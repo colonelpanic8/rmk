@@ -205,44 +205,16 @@ impl crate::KeyboardTomlConfig {
             event_config.dfu_cmd.pubs += 1; // Split-Loop as second publisher (USB-Proxy is first)
         }
 
-        // Build event channels
-        macro_rules! event_channels {
-            ($($field:ident),* $(,)?) => {
-                vec![$(
-                    EventChannel {
-                        name: stringify!($field).to_string(),
-                        channel_size: event_config.$field.channel_size,
-                        pubs: event_config.$field.pubs,
-                        subs: event_config.$field.subs,
-                    },
-                )*]
-            };
-        }
-
-        let mut events = event_channels!(
-            connection_status_change,
-            modifier,
-            keyboard,
-            layer_change,
-            wpm_update,
-            led_indicator,
-            sleep_state,
-            battery_status,
-            battery_adc,
-            charging_state,
-            pointing,
-            touch,
-            peripheral_connected,
-            central_connected,
-            peripheral_battery,
-            clear_peer,
-            dongle_state,
-            dfu_status,
-            dfu_cmd,
-            action,
-            custom_message,
-            custom_message_out,
-        );
+        let mut events: Vec<EventChannel> = event_config
+            .into_channels()
+            .into_iter()
+            .map(|(name, channel)| EventChannel {
+                name: name.to_string(),
+                channel_size: channel.channel_size,
+                pubs: channel.pubs,
+                subs: channel.subs,
+            })
+            .collect();
 
         // Auto-bump subscriber counts based on enabled feature flags.
         // Declarations live in subscriber_default.toml.
