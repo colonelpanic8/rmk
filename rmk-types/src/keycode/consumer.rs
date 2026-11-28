@@ -202,59 +202,81 @@ impl ConsumerKey {
     pub fn all() -> impl Iterator<Item = Self> {
         <Self as strum::IntoEnumIterator>::iter()
     }
+}
 
-    /// Convert ConsumerKey to the corresponding HidKeyCode
-    pub fn to_hid_keycode(&self) -> Option<HidKeyCode> {
-        match self {
-            ConsumerKey::Mute => Some(HidKeyCode::AudioMute),
-            ConsumerKey::VolumeIncrement => Some(HidKeyCode::AudioVolUp),
-            ConsumerKey::VolumeDecrement => Some(HidKeyCode::AudioVolDown),
-            ConsumerKey::NextTrack => Some(HidKeyCode::MediaNextTrack),
-            ConsumerKey::PrevTrack => Some(HidKeyCode::MediaPrevTrack),
-            ConsumerKey::StopPlay => Some(HidKeyCode::MediaStop),
-            ConsumerKey::PlayPause => Some(HidKeyCode::MediaPlayPause),
-            ConsumerKey::Record => Some(HidKeyCode::MediaSelect),
-            ConsumerKey::Eject => Some(HidKeyCode::MediaEject),
-            ConsumerKey::Email => Some(HidKeyCode::Mail),
-            ConsumerKey::Calculator => Some(HidKeyCode::Calculator),
-            ConsumerKey::LocalBrowser => Some(HidKeyCode::MyComputer),
-            ConsumerKey::Search => Some(HidKeyCode::WwwSearch),
-            ConsumerKey::Home => Some(HidKeyCode::WwwHome),
-            ConsumerKey::Back => Some(HidKeyCode::WwwBack),
-            ConsumerKey::Forward => Some(HidKeyCode::WwwForward),
-            ConsumerKey::Stop => Some(HidKeyCode::WwwStop),
-            ConsumerKey::Refresh => Some(HidKeyCode::WwwRefresh),
-            ConsumerKey::Bookmarks => Some(HidKeyCode::WwwFavorites),
-            ConsumerKey::FastForward => Some(HidKeyCode::MediaFastForward),
-            ConsumerKey::Rewind => Some(HidKeyCode::MediaRewind),
-            ConsumerKey::BrightnessUp => Some(HidKeyCode::BrightnessUp),
-            ConsumerKey::BrightnessDown => Some(HidKeyCode::BrightnessDown),
-            ConsumerKey::ControlPanel => Some(HidKeyCode::ControlPanel),
-            ConsumerKey::Assistant => Some(HidKeyCode::Assistant),
-            ConsumerKey::DesktopShowAllWindows => Some(HidKeyCode::MissionControl),
-            ConsumerKey::AcSoftKeyLeft => Some(HidKeyCode::Launchpad),
-            ConsumerKey::Redo => Some(HidKeyCode::AcRedo),
-            ConsumerKey::SnapShot => Some(HidKeyCode::SnapShot),
-            ConsumerKey::Play => Some(HidKeyCode::MediaPlay),
-            ConsumerKey::Pause => Some(HidKeyCode::MediaPause),
-            ConsumerKey::RandomPlay => Some(HidKeyCode::MediaRandomPlay),
-            ConsumerKey::Repeat => Some(HidKeyCode::MediaRepeat),
-            ConsumerKey::StopEject => Some(HidKeyCode::MediaStopEject),
-            ConsumerKey::Lock => Some(HidKeyCode::ScreenLock),
-            ConsumerKey::New => Some(HidKeyCode::AcNew),
-            ConsumerKey::Open => Some(HidKeyCode::AcOpen),
-            ConsumerKey::Close => Some(HidKeyCode::AcClose),
-            ConsumerKey::Exit => Some(HidKeyCode::AcExit),
-            ConsumerKey::Save => Some(HidKeyCode::AcSave),
-            ConsumerKey::Print => Some(HidKeyCode::AcPrint),
-            ConsumerKey::Properties => Some(HidKeyCode::AcProperties),
-            ConsumerKey::Undo => Some(HidKeyCode::AcUndo),
-            ConsumerKey::Copy => Some(HidKeyCode::AcCopy),
-            ConsumerKey::Cut => Some(HidKeyCode::AcCut),
-            ConsumerKey::Paste => Some(HidKeyCode::AcPaste),
-            ConsumerKey::Find => Some(HidKeyCode::AcFind),
-            ConsumerKey::NextKeyboardLayoutSelect => Some(HidKeyCode::NextKeyboardLayoutSelect),
-            _ => None,
+/// Pairs each consumer key with the `HidKeyCode` that stands for it, and
+/// defines the conversion in both directions.
+macro_rules! consumer_hid_aliases {
+    ($($consumer:ident <=> $hid:ident),* $(,)?) => {
+        impl ConsumerKey {
+            /// Convert ConsumerKey to the corresponding HidKeyCode
+            pub fn to_hid_keycode(&self) -> Option<HidKeyCode> {
+                match self {
+                    $(ConsumerKey::$consumer => Some(HidKeyCode::$hid),)*
+                    _ => None,
+                }
+            }
         }
-    }
+
+        impl HidKeyCode {
+            /// Some hid keycodes are processed as consumer keys, for compatibility
+            pub fn process_as_consumer(&self) -> Option<ConsumerKey> {
+                match self {
+                    $(HidKeyCode::$hid => Some(ConsumerKey::$consumer),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+consumer_hid_aliases! {
+    Mute <=> AudioMute,
+    VolumeIncrement <=> AudioVolUp,
+    VolumeDecrement <=> AudioVolDown,
+    NextTrack <=> MediaNextTrack,
+    PrevTrack <=> MediaPrevTrack,
+    StopPlay <=> MediaStop,
+    PlayPause <=> MediaPlayPause,
+    Record <=> MediaSelect,
+    Eject <=> MediaEject,
+    Email <=> Mail,
+    Calculator <=> Calculator,
+    LocalBrowser <=> MyComputer,
+    Search <=> WwwSearch,
+    Home <=> WwwHome,
+    Back <=> WwwBack,
+    Forward <=> WwwForward,
+    Stop <=> WwwStop,
+    Refresh <=> WwwRefresh,
+    Bookmarks <=> WwwFavorites,
+    FastForward <=> MediaFastForward,
+    Rewind <=> MediaRewind,
+    BrightnessUp <=> BrightnessUp,
+    BrightnessDown <=> BrightnessDown,
+    ControlPanel <=> ControlPanel,
+    Assistant <=> Assistant,
+    DesktopShowAllWindows <=> MissionControl,
+    AcSoftKeyLeft <=> Launchpad,
+    Redo <=> AcRedo,
+    SnapShot <=> SnapShot,
+    Play <=> MediaPlay,
+    Pause <=> MediaPause,
+    RandomPlay <=> MediaRandomPlay,
+    Repeat <=> MediaRepeat,
+    StopEject <=> MediaStopEject,
+    Lock <=> ScreenLock,
+    New <=> AcNew,
+    Open <=> AcOpen,
+    Close <=> AcClose,
+    Exit <=> AcExit,
+    Save <=> AcSave,
+    Print <=> AcPrint,
+    Properties <=> AcProperties,
+    Undo <=> AcUndo,
+    Copy <=> AcCopy,
+    Cut <=> AcCut,
+    Paste <=> AcPaste,
+    Find <=> AcFind,
+    NextKeyboardLayoutSelect <=> NextKeyboardLayoutSelect,
 }

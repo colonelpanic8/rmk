@@ -4,7 +4,6 @@ use postcard::experimental::max_size::MaxSize;
 use serde::{Deserialize, Serialize};
 use strum::FromRepr;
 
-use super::consumer::ConsumerKey;
 use super::system_control::SystemControlKey;
 use crate::modifier::ModifierCombination;
 
@@ -470,61 +469,6 @@ impl HidKeyCode {
             return true;
         }
         false
-    }
-
-    /// Some hid keycodes are processed as consumer keys, for compatibility
-    pub fn process_as_consumer(&self) -> Option<ConsumerKey> {
-        match self {
-            HidKeyCode::AudioMute => Some(ConsumerKey::Mute),
-            HidKeyCode::AudioVolUp => Some(ConsumerKey::VolumeIncrement),
-            HidKeyCode::AudioVolDown => Some(ConsumerKey::VolumeDecrement),
-            HidKeyCode::MediaNextTrack => Some(ConsumerKey::NextTrack),
-            HidKeyCode::MediaPrevTrack => Some(ConsumerKey::PrevTrack),
-            HidKeyCode::MediaStop => Some(ConsumerKey::StopPlay),
-            HidKeyCode::MediaPlayPause => Some(ConsumerKey::PlayPause),
-            HidKeyCode::MediaSelect => Some(ConsumerKey::Record),
-            HidKeyCode::MediaEject => Some(ConsumerKey::Eject),
-            HidKeyCode::Mail => Some(ConsumerKey::Email),
-            HidKeyCode::Calculator => Some(ConsumerKey::Calculator),
-            HidKeyCode::MyComputer => Some(ConsumerKey::LocalBrowser),
-            HidKeyCode::WwwSearch => Some(ConsumerKey::Search),
-            HidKeyCode::WwwHome => Some(ConsumerKey::Home),
-            HidKeyCode::WwwBack => Some(ConsumerKey::Back),
-            HidKeyCode::WwwForward => Some(ConsumerKey::Forward),
-            HidKeyCode::WwwStop => Some(ConsumerKey::Stop),
-            HidKeyCode::WwwRefresh => Some(ConsumerKey::Refresh),
-            HidKeyCode::WwwFavorites => Some(ConsumerKey::Bookmarks),
-            HidKeyCode::MediaFastForward => Some(ConsumerKey::FastForward),
-            HidKeyCode::MediaRewind => Some(ConsumerKey::Rewind),
-            HidKeyCode::BrightnessUp => Some(ConsumerKey::BrightnessUp),
-            HidKeyCode::BrightnessDown => Some(ConsumerKey::BrightnessDown),
-            HidKeyCode::ControlPanel => Some(ConsumerKey::ControlPanel),
-            HidKeyCode::Assistant => Some(ConsumerKey::Assistant),
-            HidKeyCode::MissionControl => Some(ConsumerKey::DesktopShowAllWindows),
-            HidKeyCode::Launchpad => Some(ConsumerKey::AcSoftKeyLeft),
-            HidKeyCode::AcRedo => Some(ConsumerKey::Redo),
-            HidKeyCode::SnapShot => Some(ConsumerKey::SnapShot),
-            HidKeyCode::MediaPlay => Some(ConsumerKey::Play),
-            HidKeyCode::MediaPause => Some(ConsumerKey::Pause),
-            HidKeyCode::MediaRandomPlay => Some(ConsumerKey::RandomPlay),
-            HidKeyCode::MediaRepeat => Some(ConsumerKey::Repeat),
-            HidKeyCode::MediaStopEject => Some(ConsumerKey::StopEject),
-            HidKeyCode::ScreenLock => Some(ConsumerKey::Lock),
-            HidKeyCode::AcNew => Some(ConsumerKey::New),
-            HidKeyCode::AcOpen => Some(ConsumerKey::Open),
-            HidKeyCode::AcClose => Some(ConsumerKey::Close),
-            HidKeyCode::AcExit => Some(ConsumerKey::Exit),
-            HidKeyCode::AcSave => Some(ConsumerKey::Save),
-            HidKeyCode::AcPrint => Some(ConsumerKey::Print),
-            HidKeyCode::AcProperties => Some(ConsumerKey::Properties),
-            HidKeyCode::AcUndo => Some(ConsumerKey::Undo),
-            HidKeyCode::AcCopy => Some(ConsumerKey::Copy),
-            HidKeyCode::AcCut => Some(ConsumerKey::Cut),
-            HidKeyCode::AcPaste => Some(ConsumerKey::Paste),
-            HidKeyCode::AcFind => Some(ConsumerKey::Find),
-            HidKeyCode::NextKeyboardLayoutSelect => Some(ConsumerKey::NextKeyboardLayoutSelect),
-            _ => None,
-        }
     }
 
     /// Some hid keycodes are processed as system control keys, for compatibility
