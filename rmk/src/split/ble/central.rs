@@ -11,7 +11,9 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer, with_timeout};
 use trouble_host::prelude::*;
 
-use super::GattSplitMessage;
+#[cfg(feature = "custom_message")]
+use super::{CUSTOM_TO_CENTRAL_UUID, CUSTOM_TO_PERIPHERAL_UUID};
+use super::{GattSplitMessage, MESSAGE_TO_CENTRAL_UUID, MESSAGE_TO_PERIPHERAL_UUID, SPLIT_SERVICE_UUID};
 use crate::ble::adv::Adv;
 use crate::ble::scan::{SPLIT_CENTRAL_SCAN_WINDOW, connect, scan_config, start_scan};
 use crate::ble::{CentralCmds, update_ble_phy, update_conn_params, wait_for_stack_started};
@@ -33,16 +35,6 @@ enum SlotState {
     /// The link is up and handed to the slot's session task.
     Connected([u8; 6]),
 }
-
-// The split service and its two characteristics, declared by `#[gatt_service]`
-// in `split::ble::peripheral` and discovered by UUID here.
-const SPLIT_SERVICE_UUID: u128 = 0x4dd5fbaa_18e5_4b07_bf0a_353698659946;
-const MESSAGE_TO_CENTRAL_UUID: u128 = 0x0e6313e3_bd0b_45c2_8d2e_37a2e8128bc3;
-const MESSAGE_TO_PERIPHERAL_UUID: u128 = 0x4b3514fb_cae4_4d38_a097_3a2a3d1c3b9c;
-#[cfg(feature = "custom_message")]
-const CUSTOM_TO_CENTRAL_UUID: u128 = 0x5f2a7c14_9b3e_4a51_8d76_2c1e4b8a6f03;
-#[cfg(feature = "custom_message")]
-const CUSTOM_TO_PERIPHERAL_UUID: u128 = 0x5f2a7c15_9b3e_4a51_8d76_2c1e4b8a6f03;
 
 /// Scan for peripheral addresses, connect them, and hand each connection to
 /// that slot's session; sessions report back on `ended`.
@@ -467,19 +459,17 @@ async fn discover_and_run_manager<C: Controller + ControllerCmdAsync<LeSetPhy>, 
     client: &GattClient<'_, C, P, 10>,
     matrix_config: PeripheralMatrixConfig,
 ) -> Result<(), BleHostError<C::Error>> {
-    let services = client
-        .services_by_uuid(&Uuid::new_long(SPLIT_SERVICE_UUID.to_le_bytes()))
-        .await?;
+    let services = client.services_by_uuid(&SPLIT_SERVICE_UUID.into()).await?;
     info!("Services found");
     let Some(service) = services.first() else {
         return Ok(());
     };
     let message_to_central = client
-        .characteristic_by_uuid::<GattSplitMessage>(service, &Uuid::new_long(MESSAGE_TO_CENTRAL_UUID.to_le_bytes()))
+        .characteristic_by_uuid::<GattSplitMessage>(service, &MESSAGE_TO_CENTRAL_UUID.into())
         .await?;
     info!("Message to central found");
     let message_to_peripheral = client
-        .characteristic_by_uuid::<GattSplitMessage>(service, &Uuid::new_long(MESSAGE_TO_PERIPHERAL_UUID.to_le_bytes()))
+        .characteristic_by_uuid::<GattSplitMessage>(service, &MESSAGE_TO_PERIPHERAL_UUID.into())
         .await?;
     info!("Subscribing notifications");
     let listener = client.subscribe(&message_to_central, false).await?;
@@ -501,14 +491,14 @@ async fn discover_and_run_manager<C: Controller + ControllerCmdAsync<LeSetPhy>, 
         let to_central = client
             .characteristic_by_uuid::<heapless::Vec<u8, { CustomMessage::POSTCARD_MAX_SIZE }>>(
                 service,
-                &Uuid::new_long(CUSTOM_TO_CENTRAL_UUID.to_le_bytes()),
+                &CUSTOM_TO_CENTRAL_UUID.into(),
             )
             .await
             .ok();
         let to_peripheral = client
             .characteristic_by_uuid::<heapless::Vec<u8, { CustomMessage::POSTCARD_MAX_SIZE }>>(
                 service,
-                &Uuid::new_long(CUSTOM_TO_PERIPHERAL_UUID.to_le_bytes()),
+                &CUSTOM_TO_PERIPHERAL_UUID.into(),
             )
             .await
             .ok();

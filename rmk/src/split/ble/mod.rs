@@ -8,6 +8,15 @@ use trouble_host::types::gatt_traits::AsGatt;
 use super::SplitMessage;
 use super::driver::SplitDriverError;
 
+// The split service and its characteristics: served by the peripheral, discovered by the central.
+pub(crate) const SPLIT_SERVICE_UUID: u128 = 0x4dd5fbaa_18e5_4b07_bf0a_353698659946;
+pub(crate) const MESSAGE_TO_CENTRAL_UUID: u128 = 0x0e6313e3_bd0b_45c2_8d2e_37a2e8128bc3;
+pub(crate) const MESSAGE_TO_PERIPHERAL_UUID: u128 = 0x4b3514fb_cae4_4d38_a097_3a2a3d1c3b9c;
+#[cfg(feature = "custom_message")]
+pub(crate) const CUSTOM_TO_CENTRAL_UUID: u128 = 0x5f2a7c14_9b3e_4a51_8d76_2c1e4b8a6f03;
+#[cfg(feature = "custom_message")]
+pub(crate) const CUSTOM_TO_PERIPHERAL_UUID: u128 = 0x5f2a7c15_9b3e_4a51_8d76_2c1e4b8a6f03;
+
 #[derive(Clone, Debug, Serialize, Deserialize, MaxSize)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct PeerAddress {
