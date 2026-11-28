@@ -9,7 +9,7 @@ use embassy_usb::types::{InterfaceNumber, StringIndex};
 use rmk_types::dfu::DfuStatus;
 use static_cell::StaticCell;
 
-use crate::dfu::{BLOCK_SIZE_DFU, DFU_WRITE_FAILED, DfuCmd, MAX_DFU_ALTS};
+use crate::dfu::{BLOCK_SIZE_DFU, DFU_WRITE_FAILED, DfuCmd, DfuTarget, MAX_DFU_ALTS};
 use crate::event::{DfuCmdEvent, DfuStatusEvent, publish_event};
 
 /// Synchronous DFU handler for every alternate setting (alt 0 = central,
@@ -22,7 +22,7 @@ use crate::event::{DfuCmdEvent, DfuStatusEvent, publish_event};
 /// lock gate (if enabled) is checked here so every DFU start path shares
 /// one place.
 struct ProxyUsbDfuHandler {
-    target: crate::dfu::DfuTarget,
+    target: DfuTarget,
     /// Running byte offset — each `Write` advances by the block size.
     written: u32,
 }
@@ -172,34 +172,30 @@ pub(crate) fn register_dfu_iface<D: embassy_usb::driver::Driver<'static>>(
     product_name: &'static str,
     #[cfg(feature = "dfu_split")] num_peripherals: usize,
 ) {
-    let central_attrs = DfuAttributes::CAN_DOWNLOAD | DfuAttributes::WILL_DETACH;
     let string_idx = builder.string();
+
+    #[cfg(feature = "dfu_split")]
+    let num_alts = 1 + num_peripherals.min(MAX_DFU_ALTS - 1);
+    #[cfg(not(feature = "dfu_split"))]
+    let num_alts = 1;
 
     let mut func = builder.function(0x00, 0x00, 0x00); // class/subclass/protocol deferred to interface
     let mut iface = func.interface();
-    let mut alt = iface.alt_setting(0xFE, 0x01, 0x02, Some(string_idx)); // class=AppSpecific, sub=DFU, proto=DFU mode
-    alt.descriptor(
-        0x21, // DFU FUNCTIONAL descriptor type
-        &[
-            central_attrs.bits(), // bmAttributes
-            0xc4,
-            0x09,                                 // wDetachTimeout = 2500 ms (LE)
-            (BLOCK_SIZE_DFU & 0xff) as u8,        // wTransferSize LSB
-            ((BLOCK_SIZE_DFU >> 8) & 0xff) as u8, // wTransferSize MSB
-            0x10,
-            0x01, // bcdDFUVersion = 1.1 (LE)
-        ],
-    );
-
-    #[cfg(feature = "dfu_split")]
-    let num_split = num_peripherals.min(MAX_DFU_ALTS - 1);
-    #[cfg(feature = "dfu_split")]
-    for _ in 0..num_split {
-        let mut alt = iface.alt_setting(0xFE, 0x01, 0x02, Some(string_idx)); // class=AppSpecific, sub=DFU, proto=DFU mode
-        alt.descriptor(
+    let mut handlers: [Option<DfuState<ProxyUsbDfuHandler>>; MAX_DFU_ALTS] = Default::default();
+    for (alt, slot) in handlers.iter_mut().enumerate().take(num_alts) {
+        // Alt 0 is the central, alts 1..N are the split peripherals.
+        let (target, attrs) = match alt.checked_sub(1) {
+            None => (
+                DfuTarget::Central,
+                DfuAttributes::CAN_DOWNLOAD | DfuAttributes::WILL_DETACH,
+            ),
+            Some(id) => (DfuTarget::ForwardPeripheral(id as u8), DfuAttributes::CAN_DOWNLOAD),
+        };
+        let mut alt_setting = iface.alt_setting(0xFE, 0x01, 0x02, Some(string_idx)); // class=AppSpecific, sub=DFU, proto=DFU mode
+        alt_setting.descriptor(
             0x21, // DFU FUNCTIONAL descriptor type
             &[
-                DfuAttributes::CAN_DOWNLOAD.bits(), // bmAttributes
+                attrs.bits(), // bmAttributes
                 0xc4,
                 0x09,                                 // wDetachTimeout = 2500 ms (LE)
                 (BLOCK_SIZE_DFU & 0xff) as u8,        // wTransferSize LSB
@@ -208,34 +204,13 @@ pub(crate) fn register_dfu_iface<D: embassy_usb::driver::Driver<'static>>(
                 0x01, // bcdDFUVersion = 1.1 (LE)
             ],
         );
+        *slot = Some(DfuState::new(ProxyUsbDfuHandler { target, written: 0 }, attrs));
     }
     drop(func);
 
     static DFU_IFACE: StaticCell<UsbDfuIface> = StaticCell::new();
     let dfu_iface = DFU_IFACE.init(UsbDfuIface {
-        handlers: {
-            let mut slots: [Option<DfuState<ProxyUsbDfuHandler>>; MAX_DFU_ALTS] = Default::default();
-            // Alt 0: central
-            slots[0] = Some(DfuState::new(
-                ProxyUsbDfuHandler {
-                    target: crate::dfu::DfuTarget::Central,
-                    written: 0,
-                },
-                central_attrs,
-            ));
-            // Alt 1..N: split peripherals
-            #[cfg(feature = "dfu_split")]
-            for id in 0..num_split {
-                slots[id + 1] = Some(DfuState::new(
-                    ProxyUsbDfuHandler {
-                        target: crate::dfu::DfuTarget::ForwardPeripheral(id as u8),
-                        written: 0,
-                    },
-                    DfuAttributes::CAN_DOWNLOAD,
-                ));
-            }
-            slots
-        },
+        handlers,
         current_alt: 0,
     });
     builder.handler(dfu_iface);
