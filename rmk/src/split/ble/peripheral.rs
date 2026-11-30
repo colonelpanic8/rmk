@@ -10,7 +10,9 @@ use trouble_host::prelude::*;
 
 #[cfg(feature = "storage")]
 use super::PeerAddress;
-use super::{GattSplitMessage, SplitMessage};
+#[cfg(feature = "custom_message")]
+use super::{CUSTOM_TO_CENTRAL_UUID, CUSTOM_TO_PERIPHERAL_UUID};
+use super::{GattSplitMessage, MESSAGE_TO_CENTRAL_UUID, MESSAGE_TO_PERIPHERAL_UUID, SPLIT_SERVICE_UUID, SplitMessage};
 use crate::ble::ExtAdvCmds;
 use crate::ble::adv::{Adv, advertise};
 #[cfg(feature = "custom_message")]
@@ -23,19 +25,19 @@ use crate::split::peripheral::SplitPeripheral;
 use crate::state::update_status;
 
 /// Gatt service used in split peripheral to send split message to central
-#[gatt_service(uuid = "4dd5fbaa-18e5-4b07-bf0a-353698659946")]
+#[gatt_service(uuid = SPLIT_SERVICE_UUID)]
 pub(crate) struct SplitBleService {
-    #[characteristic(uuid = "0e6313e3-bd0b-45c2-8d2e-37a2e8128bc3", read, notify, indicate)]
+    #[characteristic(uuid = MESSAGE_TO_CENTRAL_UUID, read, notify, indicate)]
     pub(crate) message_to_central: GattSplitMessage,
 
-    #[characteristic(uuid = "4b3514fb-cae4-4d38-a097-3a2a3d1c3b9c", write_without_response, read, notify)]
+    #[characteristic(uuid = MESSAGE_TO_PERIPHERAL_UUID, write_without_response, read, notify)]
     pub(crate) message_to_peripheral: GattSplitMessage,
 
     #[cfg(feature = "custom_message")]
-    #[characteristic(uuid = "5f2a7c14-9b3e-4a51-8d76-2c1e4b8a6f03", read, notify)]
+    #[characteristic(uuid = CUSTOM_TO_CENTRAL_UUID, read, notify)]
     pub(crate) custom_to_central: heapless::Vec<u8, { crate::custom_message::CustomMessage::POSTCARD_MAX_SIZE }>,
     #[cfg(feature = "custom_message")]
-    #[characteristic(uuid = "5f2a7c15-9b3e-4a51-8d76-2c1e4b8a6f03", write_without_response, read)]
+    #[characteristic(uuid = CUSTOM_TO_PERIPHERAL_UUID, write_without_response, read)]
     pub(crate) custom_to_peripheral: heapless::Vec<u8, { crate::custom_message::CustomMessage::POSTCARD_MAX_SIZE }>,
 }
 
