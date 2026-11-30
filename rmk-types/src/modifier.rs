@@ -3,8 +3,6 @@
 //! This module provides efficient handling of keyboard modifier states using
 //! bitfield structures. It supports both left and right variants of all
 //! standard modifiers (Ctrl, Shift, Alt, GUI).
-use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
-
 use bitfield_struct::bitfield;
 use postcard::experimental::max_size::MaxSize;
 use serde::{Deserialize, Serialize};
@@ -76,41 +74,7 @@ crate::bitfield_named_serde!(ModifierCombination, "ModifierCombination", {
     right_gui = with_right_gui,
 });
 
-impl BitOr for ModifierCombination {
-    type Output = Self;
-
-    fn bitor(self, rhs: Self) -> Self::Output {
-        Self::from_bits(self.into_bits() | rhs.into_bits())
-    }
-}
-
-impl BitAnd for ModifierCombination {
-    type Output = Self;
-
-    fn bitand(self, rhs: Self) -> Self::Output {
-        Self::from_bits(self.into_bits() & rhs.into_bits())
-    }
-}
-
-impl BitAndAssign for ModifierCombination {
-    fn bitand_assign(&mut self, rhs: Self) {
-        *self = *self & rhs;
-    }
-}
-
-impl BitOrAssign for ModifierCombination {
-    fn bitor_assign(&mut self, rhs: Self) {
-        *self = *self | rhs;
-    }
-}
-
-impl Not for ModifierCombination {
-    type Output = Self;
-
-    fn not(self) -> Self::Output {
-        Self::from_bits(!self.into_bits())
-    }
-}
+crate::bitfield_ops!(ModifierCombination);
 
 impl ModifierCombination {
     pub const LCTRL: Self = Self::new().with_left_ctrl(true);
