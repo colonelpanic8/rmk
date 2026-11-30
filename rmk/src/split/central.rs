@@ -14,14 +14,18 @@ pub async fn run_peripheral_manager<S: Read + Write>(
     matrix_config: crate::split::PeripheralMatrixConfig,
     #[cfg(feature = "dfu_split")] policy: crate::split::dfu::UpdatePolicy,
 ) {
-    crate::split::serial::run_serial_peripheral_manager(
+    let peripheral_manager = crate::split::driver::PeripheralManager::new(
+        crate::split::serial::SerialSplitDriver::new(receiver),
         id,
-        receiver,
         matrix_config,
         #[cfg(feature = "dfu_split")]
         policy,
-    )
-    .await;
+    );
+    info!("Running peripheral manager {}", id);
+
+    // A wired peripheral is connected for as long as its manager runs.
+    crate::split::driver::set_peripheral_connected(id, true);
+    peripheral_manager.run().await;
 }
 
 /// Run the manager task for one peripheral on a polled half-duplex bus.
