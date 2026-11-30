@@ -3,7 +3,6 @@ use std::path::Path;
 
 use config::{Config, File, FileFormat};
 use serde::{Deserialize, de};
-use serde_inline_default::serde_inline_default;
 
 /// Event channel default configuration
 const EVENT_DEFAULT_CONFIG: &str = include_str!("default_config/event_default.toml");
@@ -316,36 +315,27 @@ impl KeyboardTomlConfig {
 }
 
 /// Keyboard constants configuration for performance and hardware limits
-#[serde_inline_default]
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub(crate) struct RmkConstantsConfig {
     /// Mouse key interval (ms) - controls mouse movement speed
-    #[serde_inline_default(20)]
     pub mouse_key_interval: u16,
     /// Mouse wheel interval (ms) - controls scrolling speed
-    #[serde_inline_default(80)]
     pub mouse_wheel_interval: u16,
     /// The size of the largest custom message.
-    #[serde_inline_default(241)]
     pub max_custom_message_size: usize,
     /// Maximum number of combos keyboard can store
-    #[serde_inline_default(8)]
     #[serde(deserialize_with = "check_max_combos")]
     pub max_combos: usize,
     /// Maximum number of keys pressed simultaneously in a combo
-    #[serde_inline_default(4)]
     pub max_combo_keys: usize,
     /// Maximum number of forks for conditional key actions
-    #[serde_inline_default(8)]
     #[serde(deserialize_with = "check_max_forks")]
     pub max_forks: usize,
     /// Maximum number of morses keyboard can store
-    #[serde_inline_default(8)]
     #[serde(deserialize_with = "check_max_morses")]
     pub max_morses: usize,
     /// Capacity of the morse profile table (named profiles in `[behavior.morse.profiles]`)
-    #[serde_inline_default(16)]
     #[serde(deserialize_with = "check_max_morse_profiles")]
     pub max_morse_profiles: usize,
     /// Capacity of the hold trigger position table, counting every `hold_trigger_key_positions`
@@ -355,40 +345,29 @@ pub(crate) struct RmkConstantsConfig {
     #[serde(deserialize_with = "check_max_hold_trigger_key_positions")]
     pub max_hold_trigger_key_positions: usize,
     /// Maximum number of patterns a morse key can handle
-    #[serde_inline_default(8)]
     #[serde(deserialize_with = "check_max_patterns_per_key")]
     pub max_patterns_per_key: usize,
     /// Maximum number of macros, default and host-written together
-    #[serde_inline_default(32)]
     #[serde(deserialize_with = "check_max_macros")]
     pub max_macros: usize,
     /// Bytes of the buffer every macro shares, a multiple of 32
-    #[serde_inline_default(256)]
     #[serde(deserialize_with = "check_macro_space_size")]
     pub macro_space_size: usize,
     /// Default debounce time in ms
-    #[serde_inline_default(20)]
     pub debounce_time: u16,
     /// Delay between complete normal-matrix scans in microseconds; zero only yields.
-    #[serde_inline_default(1000)]
     pub matrix_scan_interval_us: u32,
     /// Report channel size
-    #[serde_inline_default(16)]
     pub report_channel_size: usize,
     /// Vial channel size
-    #[serde_inline_default(4)]
     pub vial_channel_size: usize,
     /// Flash channel size
-    #[serde_inline_default(4)]
     pub flash_channel_size: usize,
     /// The number of the split peripherals
-    #[serde_inline_default(0)]
     pub num_split_peripherals: usize,
     /// The number of available BLE profiles
-    #[serde_inline_default(3)]
     pub num_ble_profiles: usize,
     /// Unibody/split central sleep timeout in seconds, independent of transport (0 = disabled).
-    #[serde_inline_default(0)]
     pub split_central_sleep_timeout_seconds: u32,
     /// Maximum BLE peripheral latency on external power, in active connection events.
     #[serde_inline_default(30)]
@@ -399,18 +378,15 @@ pub(crate) struct RmkConstantsConfig {
     #[serde(deserialize_with = "check_split_central_max_latency")]
     pub split_central_max_latency_battery: u16,
     /// Maximum number of auto mouse layer entries; auto-derived from `[[behavior.auto_mouse_layer]]` if unset.
-    #[serde(default)]
     pub max_auto_mouse_layers: Option<usize>,
     /// Maximum number of per-layer mouse scaling entries; auto-derived from `[[behavior.mouse_layer_scale]]` if unset.
     #[serde(default)]
     pub max_mouse_layer_scales: Option<usize>,
     /// Exact RAM of each Rynk RX/TX frame buffer (bytes), payload capacity and bulk counts derive from it.
     /// Default 488 fills exactly two BLE notifications.
-    #[serde_inline_default(488)]
     pub rynk_buffer_size: usize,
     /// Length of one dongle pairing window in seconds: repeated while no
     /// keyboard is bonded, opened once at power-on otherwise (dongle firmware only)
-    #[serde_inline_default(30)]
     pub dongle_pairing_window_secs: u32,
 }
 
@@ -1141,10 +1117,9 @@ pub struct PinConfig {
 
 /// Configurations for dependencies
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub struct DependencyConfig {
     /// Enable defmt log or not
-    #[serde(default = "default_true")]
     pub defmt_log: bool,
 }
 
@@ -1631,27 +1606,22 @@ fn parse_duration_millis<'de, D: de::Deserializer<'de>>(deserializer: D) -> Resu
 }
 
 /// Configuration for host tools
-#[serde_inline_default]
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, default)]
 pub(crate) struct HostConfig {
     /// Whether Vial is enabled
-    #[serde_inline_default(true)]
     pub vial_enabled: bool,
     /// Whether the RMK-native Rynk protocol is enabled. Mutually exclusive
     /// with `vial_enabled` (the underlying Cargo features conflict).
-    #[serde_inline_default(false)]
     pub rynk_enabled: bool,
     /// Physical keys (row, col) held simultaneously to unlock Vial (optional).
     pub unlock_keys: Option<Vec<[u8; 2]>>,
     /// Start (and stay) unlocked, bypassing the unlock-key combo (default:
     /// false). Renamed from `vial_insecure`; the old name still parses.
     #[serde(alias = "vial_insecure")]
-    #[serde_inline_default(false)]
     pub insecure: bool,
     /// Legacy Rynk physical-lock policy, retained for configuration
     /// compatibility. Maintenance mode now gates all writes unconditionally.
-    #[serde_inline_default(false)]
     pub write_requires_unlock: bool,
     /// Whether the maintenance lock starts engaged. The live value can be
     /// toggled by `MaintenanceModeToggle` until reboot.
