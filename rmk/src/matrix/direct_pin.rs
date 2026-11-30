@@ -173,7 +173,9 @@ mod tests {
     use core::convert::Infallible;
     use std::rc::Rc;
 
-    use embedded_hal::digital::ErrorType;
+    use embedded_hal::digital::{ErrorType, InputPin};
+    #[cfg(feature = "async_matrix")]
+    use embedded_hal_async::digital::Wait;
 
     use super::*;
     use crate::test_support::test_block_on;
