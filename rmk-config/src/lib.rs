@@ -386,31 +386,35 @@ pub(crate) struct RmkConstantsConfig {
     pub dongle_pairing_window_secs: u32,
 }
 
-fn check_max_combos<'de, D>(deserializer: D) -> Result<usize, D::Error>
-where
-    D: de::Deserializer<'de>,
-{
-    let value = Deserialize::deserialize(deserializer)?;
-    if value > u8::MAX as usize {
-        return Err(de::Error::custom(format!(
-            "max_combos must be between 0 and 255, got {value}"
-        )));
-    }
-    Ok(value)
+/// Generates `deserialize_with` checks for counts that must fit in a `u8`.
+macro_rules! u8_bounded {
+    ($($check:ident => $field:literal),* $(,)?) => {$(
+        fn $check<'de, D>(deserializer: D) -> Result<usize, D::Error>
+        where
+            D: de::Deserializer<'de>,
+        {
+            let value = Deserialize::deserialize(deserializer)?;
+            if value > u8::MAX as usize {
+                return Err(de::Error::custom(format!(
+                    concat!($field, " must be between 0 and 255, got {}"),
+                    value
+                )));
+            }
+            Ok(value)
+        }
+    )*};
 }
 
-fn check_max_macros<'de, D>(deserializer: D) -> Result<usize, D::Error>
-where
-    D: de::Deserializer<'de>,
-{
-    let value = Deserialize::deserialize(deserializer)?;
-    if value > u8::MAX as usize {
-        return Err(de::Error::custom(format!(
-            "max_macros must be between 0 and 255, got {value}"
-        )));
-    }
-    Ok(value)
-}
+u8_bounded!(
+    check_max_combos => "max_combos",
+    check_max_forks => "max_forks",
+    check_max_morses => "max_morses",
+    // The profile index is a `u8` in `KeyAction::TapHold` and an index with no
+    // table entry means "use the default profile", so the table may never cover
+    // the full `u8` range: capacity ≤ 255 keeps at least one index always vacant.
+    check_max_morse_profiles => "max_morse_profiles",
+    check_max_macros => "max_macros",
+);
 
 fn check_macro_space_size<'de, D>(deserializer: D) -> Result<usize, D::Error>
 where
@@ -426,22 +430,6 @@ where
     Ok(value)
 }
 
-fn check_max_morses<'de, D>(deserializer: D) -> Result<usize, D::Error>
-where
-    D: de::Deserializer<'de>,
-{
-    let value = Deserialize::deserialize(deserializer)?;
-    if value > u8::MAX as usize {
-        return Err(de::Error::custom(format!(
-            "max_morses must be between 0 and 255, got {value}"
-        )));
-    }
-    Ok(value)
-}
-
-/// The profile index is a `u8` in `KeyAction::TapHold` and an index with no
-/// table entry means "use the default profile", so the table may never cover
-/// the full `u8` range: capacity ≤ 255 keeps at least one index always vacant.
 fn check_max_hold_trigger_key_positions<'de, D>(deserializer: D) -> Result<usize, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -449,17 +437,6 @@ where
     let value = usize::deserialize(deserializer)?;
     if value > 255 {
         panic!("❌ Parse `keyboard.toml` error: max_hold_trigger_key_positions must be between 0 and 255, got {value}");
-    }
-    Ok(value)
-}
-
-fn check_max_morse_profiles<'de, D>(deserializer: D) -> Result<usize, D::Error>
-where
-    D: de::Deserializer<'de>,
-{
-    let value = Deserialize::deserialize(deserializer)?;
-    if value > 255 {
-        panic!("❌ Parse `keyboard.toml` error: max_morse_profiles must be between 0 and 255, got {value}");
     }
     Ok(value)
 }
@@ -472,19 +449,6 @@ where
     if !(4..=65536).contains(&value) {
         return Err(de::Error::custom(format!(
             "max_patterns_per_key must be between 4 and 65536, got {value}"
-        )));
-    }
-    Ok(value)
-}
-
-fn check_max_forks<'de, D>(deserializer: D) -> Result<usize, D::Error>
-where
-    D: de::Deserializer<'de>,
-{
-    let value = Deserialize::deserialize(deserializer)?;
-    if value > u8::MAX as usize {
-        return Err(de::Error::custom(format!(
-            "max_forks must be between 0 and 255, got {value}"
         )));
     }
     Ok(value)
