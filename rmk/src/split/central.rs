@@ -14,7 +14,7 @@ pub async fn run_peripheral_manager<S: Read + Write>(
     matrix_config: crate::split::PeripheralMatrixConfig,
     #[cfg(feature = "dfu_split")] policy: crate::split::dfu::UpdatePolicy,
 ) {
-    let peripheral_manager = crate::split::driver::PeripheralManager::new(
+    let mut peripheral_manager = crate::split::driver::PeripheralManager::new(
         crate::split::serial::SerialSplitDriver::new(receiver),
         id,
         matrix_config,

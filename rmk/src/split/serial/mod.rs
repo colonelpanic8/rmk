@@ -3,7 +3,7 @@ use embedded_io_async::{Read, Write};
 use heapless::Deque;
 
 use super::driver::SplitDriverError;
-use crate::split::driver::{SplitReader, SplitWriter};
+use crate::split::driver::{PeripheralManager, SplitReader, SplitWriter, set_peripheral_connected};
 use crate::split::{SPLIT_MESSAGE_MAX_SIZE, SplitMessage};
 
 /// Frame delimiter: COBS guarantees no zero bytes inside an encoded frame.
