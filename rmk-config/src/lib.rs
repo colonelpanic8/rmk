@@ -341,7 +341,6 @@ pub(crate) struct RmkConstantsConfig {
     /// Capacity of the hold trigger position table, counting every `hold_trigger_key_positions`
     /// entry across all profiles. Raised automatically to fit `keyboard.toml`; the default
     /// covers a typical home row mod setup at 3 bytes per entry.
-    #[serde_inline_default(16)]
     #[serde(deserialize_with = "check_max_hold_trigger_key_positions")]
     pub max_hold_trigger_key_positions: usize,
     /// Maximum number of patterns a morse key can handle
@@ -370,17 +369,14 @@ pub(crate) struct RmkConstantsConfig {
     /// Unibody/split central sleep timeout in seconds, independent of transport (0 = disabled).
     pub split_central_sleep_timeout_seconds: u32,
     /// Maximum BLE peripheral latency on external power, in active connection events.
-    #[serde_inline_default(30)]
     #[serde(deserialize_with = "check_split_central_max_latency")]
     pub split_central_max_latency_powered: u16,
     /// Maximum BLE peripheral latency on battery, in active connection events.
-    #[serde_inline_default(30)]
     #[serde(deserialize_with = "check_split_central_max_latency")]
     pub split_central_max_latency_battery: u16,
     /// Maximum number of auto mouse layer entries; auto-derived from `[[behavior.auto_mouse_layer]]` if unset.
     pub max_auto_mouse_layers: Option<usize>,
     /// Maximum number of per-layer mouse scaling entries; auto-derived from `[[behavior.mouse_layer_scale]]` if unset.
-    #[serde(default)]
     pub max_mouse_layer_scales: Option<usize>,
     /// Exact RAM of each Rynk RX/TX frame buffer (bytes), payload capacity and bulk counts derive from it.
     /// Default 488 fills exactly two BLE notifications.
@@ -1625,7 +1621,6 @@ pub(crate) struct HostConfig {
     pub write_requires_unlock: bool,
     /// Whether the maintenance lock starts engaged. The live value can be
     /// toggled by `MaintenanceModeToggle` until reboot.
-    #[serde_inline_default(false)]
     pub maintenance_lock_default: bool,
 }
 
