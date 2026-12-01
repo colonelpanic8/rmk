@@ -25,7 +25,7 @@ use rmk_types::protocol::rynk::{
     AbortLightingOverlayReplaceRequest, AbortLightingRuntimeConditionalSceneReplaceRequest,
     AbortLightingSceneReplaceRequest, BeginLightingOverlayReplaceRequest,
     BeginLightingRuntimeConditionalSceneReplaceRequest, BeginLightingSceneReplaceRequest, BehaviorConfig, BuildInfo,
-    ClearLightingOverlayRequest, Cmd, CommitLightingOverlayReplaceRequest,
+    ClearLightingOverlayRequest, Cmd, CommitLightingOverlayReplaceRequest, CommitLightingProgramRequest,
     CommitLightingRuntimeConditionalSceneReplaceRequest, CommitLightingSceneReplaceRequest, DeviceCapabilities,
     DeviceInfo, GetComboBulkRequest, GetComboBulkResponse, GetEncoderRequest, GetKeymapBulkRequest,
     GetKeymapBulkResponse, GetMorseBulkRequest, GetMorseBulkResponse, KeyPosition, LIGHTING_RULE_PAGE_BYTES,
@@ -36,19 +36,20 @@ use rmk_types::protocol::rynk::{
     LightingExtensionParamsRequest, LightingFramePage, LightingFrameRequest, LightingKeysPage, LightingLed,
     LightingLedsPage, LightingMatrixPosition, LightingOutputModeState, LightingOutputsPage, LightingOverlayPage,
     LightingOverlayPageRequest, LightingOverlayTransaction, LightingPageRequest, LightingPhysicalKeysPage,
-    LightingReplicaStatus, LightingResult, LightingRoutesPage, LightingRule, LightingRuleStatus, LightingRulesPage,
+    LightingProgramChunk, LightingProgramChunkRequest, LightingProgramStatus, LightingReplicaStatus, LightingResult,
+    LightingRoutesPage, LightingRule, LightingRuleStatus, LightingRulesPage,
     LightingRuntimeConditionalScenePageRequest, LightingRuntimeConditionalSceneStatus,
     LightingRuntimeConditionalSceneTransaction, LightingRuntimeConditionalScenesPage, LightingScenePageRequest,
     LightingSceneStatus, LightingSceneTransaction, LightingScenesPage, LightingState, LightingZone, LightingZoneId,
     LightingZoneMembershipsPage, LightingZonesPage, LockStatus, MatrixState, PeripheralStatus, ProtocolVersion,
     PutLightingAdvancedRuntimeConditionalSceneChunkRequest, PutLightingExtendedRuntimeConditionalSceneChunkRequest,
-    PutLightingOverlayChunkRequest, PutLightingRuleChunkRequest, PutLightingRuntimeConditionalSceneChunkRequest,
-    PutLightingSceneChunkRequest, SetComboBulkRequest, SetComboRequest, SetEncoderRequest, SetForkRequest,
-    SetKeyRequest, SetKeymapBulkRequest, SetLightingExtensionLayersRequest, SetLightingExtensionParamRequest,
-    SetLightingExtensionStateRequest, SetLightingLayerPolicyRequest, SetLightingOutputModeRequest,
-    SetLightingOverlayRequest, SetLightingSceneCellRequest, SetLightingStateRequest, SetMacroRequest,
-    SetMorseBulkRequest, SetMorseRequest, SplitCentralLatencyPolicy, SplitCentralLatencyState, StorageResetMode,
-    UnsetLightingOverlayRequest, UnsetLightingSceneCellRequest, command,
+    PutLightingOverlayChunkRequest, PutLightingProgramChunkRequest, PutLightingRuleChunkRequest,
+    PutLightingRuntimeConditionalSceneChunkRequest, PutLightingSceneChunkRequest, SetComboBulkRequest, SetComboRequest,
+    SetEncoderRequest, SetForkRequest, SetKeyRequest, SetKeymapBulkRequest, SetLightingExtensionLayersRequest,
+    SetLightingExtensionParamRequest, SetLightingExtensionStateRequest, SetLightingLayerPolicyRequest,
+    SetLightingOutputModeRequest, SetLightingOverlayRequest, SetLightingSceneCellRequest, SetLightingStateRequest,
+    SetMacroRequest, SetMorseBulkRequest, SetMorseRequest, SplitCentralLatencyPolicy, SplitCentralLatencyState,
+    StorageResetMode, UnsetLightingOverlayRequest, UnsetLightingSceneCellRequest, command,
 };
 #[cfg(feature = "alloc")]
 use rmk_types::protocol::rynk::{RYNK_HEADER_SIZE, RynkError, max_wire_size};
@@ -1017,6 +1018,39 @@ impl Client {
     ) -> Result<LightingRuntimeConditionalSceneTransaction, RynkHostError> {
         self.require_lighting(Cmd::BeginLightingRuleReplace)?;
         Self::flatten_lighting(self.request::<command::BeginLightingRuleReplace>(&request).await?)
+    }
+
+    /// The effect program the board's extension effects run, and the largest
+    /// it accepts. `Unsupported` when the board runs no effect programs;
+    /// older firmware answers `UnknownCmd`.
+    pub async fn get_lighting_program_status(&self) -> Result<LightingProgramStatus, RynkHostError> {
+        self.require_lighting(Cmd::GetLightingProgramStatus)?;
+        Self::flatten_lighting(self.request::<command::GetLightingProgramStatus>(&()).await?)
+    }
+
+    pub async fn get_lighting_program_chunk(
+        &self,
+        request: LightingProgramChunkRequest,
+    ) -> Result<LightingProgramChunk, RynkHostError> {
+        self.require_lighting(Cmd::GetLightingProgramChunk)?;
+        Self::flatten_lighting(self.request::<command::GetLightingProgramChunk>(&request).await?)
+    }
+
+    pub async fn put_lighting_program_chunk(
+        &self,
+        request: PutLightingProgramChunkRequest,
+    ) -> Result<(), RynkHostError> {
+        self.require_lighting(Cmd::PutLightingProgramChunk)?;
+        Self::flatten_lighting(self.request::<command::PutLightingProgramChunk>(&request).await?)
+    }
+
+    /// Load the staged program if its CRC-32 matches; `len` `0` unloads it.
+    pub async fn commit_lighting_program(
+        &self,
+        request: CommitLightingProgramRequest,
+    ) -> Result<LightingProgramStatus, RynkHostError> {
+        self.require_lighting(Cmd::CommitLightingProgram)?;
+        Self::flatten_lighting(self.request::<command::CommitLightingProgram>(&request).await?)
     }
 
     pub async fn put_lighting_rule_chunk(&self, request: PutLightingRuleChunkRequest) -> Result<(), RynkHostError> {

@@ -40,25 +40,27 @@ use crate::protocol::rynk::{
     AbortLightingOverlayReplaceRequest, AbortLightingRuntimeConditionalSceneReplaceRequest,
     AbortLightingSceneReplaceRequest, BeginLightingOverlayReplaceRequest,
     BeginLightingRuntimeConditionalSceneReplaceRequest, BeginLightingSceneReplaceRequest, ClearLightingOverlayRequest,
-    CommitLightingOverlayReplaceRequest, CommitLightingRuntimeConditionalSceneReplaceRequest,
-    CommitLightingSceneReplaceRequest, LightingAdvancedRuntimeConditionalScenesPageResult, LightingCapabilitiesResult,
-    LightingChanged, LightingCompiledSceneStatusResult, LightingCompiledScenesPageResult,
-    LightingConditionalSceneStatusResult, LightingConditionalScenesPageResult, LightingExtensionLayersResult,
-    LightingExtensionNamesPageResult, LightingExtensionNamesRequest, LightingExtensionParamsPageResult,
-    LightingExtensionParamsRequest, LightingExtensionResult, LightingFramePageResult, LightingFrameRequest,
-    LightingKeysPageResult, LightingLedsPageResult, LightingOutputModeStateResult, LightingOutputsPageResult,
-    LightingOverlayPageRequest, LightingOverlayPageResult, LightingOverlayTransactionResult, LightingPageRequest,
-    LightingPhysicalKeysPageResult, LightingReplicaStatusResult, LightingRoutesPageResult, LightingRuleStatusResult,
-    LightingRulesPageResult, LightingRuntimeConditionalScenePageRequest, LightingRuntimeConditionalSceneStatusResult,
+    CommitLightingOverlayReplaceRequest, CommitLightingProgramRequest,
+    CommitLightingRuntimeConditionalSceneReplaceRequest, CommitLightingSceneReplaceRequest,
+    LightingAdvancedRuntimeConditionalScenesPageResult, LightingCapabilitiesResult, LightingChanged,
+    LightingCompiledSceneStatusResult, LightingCompiledScenesPageResult, LightingConditionalSceneStatusResult,
+    LightingConditionalScenesPageResult, LightingExtensionLayersResult, LightingExtensionNamesPageResult,
+    LightingExtensionNamesRequest, LightingExtensionParamsPageResult, LightingExtensionParamsRequest,
+    LightingExtensionResult, LightingFramePageResult, LightingFrameRequest, LightingKeysPageResult,
+    LightingLedsPageResult, LightingOutputModeStateResult, LightingOutputsPageResult, LightingOverlayPageRequest,
+    LightingOverlayPageResult, LightingOverlayTransactionResult, LightingPageRequest, LightingPhysicalKeysPageResult,
+    LightingProgramChunkRequest, LightingProgramChunkResult, LightingProgramStatusResult, LightingReplicaStatusResult,
+    LightingRoutesPageResult, LightingRuleStatusResult, LightingRulesPageResult,
+    LightingRuntimeConditionalScenePageRequest, LightingRuntimeConditionalSceneStatusResult,
     LightingRuntimeConditionalSceneTransactionResult, LightingRuntimeConditionalScenesPageResult,
     LightingScenePageRequest, LightingSceneStatusResult, LightingSceneTransactionResult, LightingScenesPageResult,
     LightingStateResult, LightingUnitResult, LightingZoneMembershipsPageResult, LightingZonesPageResult,
     PutLightingAdvancedRuntimeConditionalSceneChunkRequest, PutLightingOverlayChunkRequest,
-    PutLightingRuleChunkRequest, PutLightingRuntimeConditionalSceneChunkRequest, PutLightingSceneChunkRequest,
-    SetLightingExtensionLayersRequest, SetLightingExtensionParamRequest, SetLightingExtensionStateRequest,
-    SetLightingLayerPolicyRequest, SetLightingOutputModeRequest, SetLightingOverlayRequest,
-    SetLightingSceneCellRequest, SetLightingStateRequest, SetLightingWakeLayersRequest, UnsetLightingOverlayRequest,
-    UnsetLightingSceneCellRequest,
+    PutLightingProgramChunkRequest, PutLightingRuleChunkRequest, PutLightingRuntimeConditionalSceneChunkRequest,
+    PutLightingSceneChunkRequest, SetLightingExtensionLayersRequest, SetLightingExtensionParamRequest,
+    SetLightingExtensionStateRequest, SetLightingLayerPolicyRequest, SetLightingOutputModeRequest,
+    SetLightingOverlayRequest, SetLightingSceneCellRequest, SetLightingStateRequest, SetLightingWakeLayersRequest,
+    UnsetLightingOverlayRequest, UnsetLightingSceneCellRequest,
 };
 #[cfg(all(feature = "_ble", feature = "split"))]
 use crate::protocol::rynk::{SplitCentralLatencyPolicy, SplitCentralLatencyState};
@@ -574,6 +576,20 @@ endpoints! {
     /// Discard an in-progress rule-table replacement.
     #[cfg(feature = "lighting")]
     AbortLightingRuleReplace = 0x0955: AbortLightingRuntimeConditionalSceneReplaceRequest => LightingUnitResult;
+    /// The effect program the board's extension effects run, and how large
+    /// one may be. `Unsupported` when the board runs no effect programs.
+    #[cfg(feature = "lighting")]
+    GetLightingProgramStatus = 0x0956: () => LightingProgramStatusResult;
+    /// Read the loaded program by pages.
+    #[cfg(feature = "lighting")]
+    GetLightingProgramChunk = 0x0957: LightingProgramChunkRequest => LightingProgramChunkResult;
+    /// Stage part of the next program.
+    #[cfg(feature = "lighting")]
+    PutLightingProgramChunk = 0x0958: PutLightingProgramChunkRequest => LightingUnitResult;
+    /// Check and load the staged program; `InvalidRequest` when its CRC or
+    /// contents are refused, leaving the loaded one in place.
+    #[cfg(feature = "lighting")]
+    CommitLightingProgram = 0x0959: CommitLightingProgramRequest => LightingProgramStatusResult;
 }
 
 // Define topics: `Name = value: Payload;`

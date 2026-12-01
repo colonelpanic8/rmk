@@ -14,8 +14,8 @@ use embedded_io_async::{Read, Write};
 pub use lighting::install_lighting_runtime_conditional_scenes;
 #[cfg(feature = "lighting")]
 pub use lighting::{
-    LightingReplicationStatus, PeripheralReplicaStatus, RYNK_LIGHTING_TRANSACTION_CAPACITY, RemoteFrame,
-    RemoteFramePort, RemoteFrameRequest, ReplicaDigests, ReplicationHealth, ReplicationMachineState,
+    LightingProgramStore, LightingReplicationStatus, PeripheralReplicaStatus, RYNK_LIGHTING_TRANSACTION_CAPACITY,
+    RemoteFrame, RemoteFramePort, RemoteFrameRequest, ReplicaDigests, ReplicationHealth, ReplicationMachineState,
     RynkLightingController, RynkLightingDescriptor, RynkLightingMailbox, RynkLightingReadback,
     StandardRynkLightingAdapter, install_lighting_rule, install_lighting_scenes,
 };
@@ -204,7 +204,9 @@ impl<'a> RynkService<'a> {
             | Cmd::BeginLightingRuleReplace
             | Cmd::PutLightingRuleChunk
             | Cmd::CommitLightingRuleReplace
-            | Cmd::AbortLightingRuleReplace => self.lock_config.write_requires_unlock,
+            | Cmd::AbortLightingRuleReplace
+            | Cmd::PutLightingProgramChunk
+            | Cmd::CommitLightingProgram => self.lock_config.write_requires_unlock,
             #[cfg(feature = "lighting")]
             Cmd::BeginLightingRuntimeConditionalSceneReplace
             | Cmd::PutLightingRuntimeConditionalSceneChunk
@@ -424,6 +426,14 @@ impl<'a> RynkService<'a> {
             Cmd::CommitLightingRuleReplace => serve::<command::CommitLightingRuleReplace, _>(self, msg).await,
             #[cfg(feature = "lighting")]
             Cmd::AbortLightingRuleReplace => serve::<command::AbortLightingRuleReplace, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingProgramStatus => serve::<command::GetLightingProgramStatus, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingProgramChunk => serve::<command::GetLightingProgramChunk, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::PutLightingProgramChunk => serve::<command::PutLightingProgramChunk, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::CommitLightingProgram => serve::<command::CommitLightingProgram, _>(self, msg).await,
             #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
             Cmd::BeginLightingExtendedRuntimeConditionalSceneReplace => {
                 serve::<command::BeginLightingExtendedRuntimeConditionalSceneReplace, _>(self, msg).await
