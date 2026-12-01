@@ -344,6 +344,8 @@ impl<'a> RynkService<'a> {
             | Cmd::GetLightingReplicaStatus
             | Cmd::GetLightingRuleStatus
             | Cmd::GetLightingRules
+            | Cmd::GetLightingProgramStatus
+            | Cmd::GetLightingProgramChunk
             | Cmd::GetLightingRuntimeConditionalSceneStatus
             | Cmd::GetLightingRuntimeConditionalScenes
             | Cmd::GetLightingExtendedRuntimeConditionalSceneStatus
