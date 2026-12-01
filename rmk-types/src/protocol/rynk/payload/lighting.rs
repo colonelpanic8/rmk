@@ -49,6 +49,8 @@ pub const LIGHTING_EXTENSION_NAME_SIZE: usize = 16;
 pub const LIGHTING_EXTENSION_NAME_CHUNK: usize = 8;
 /// Number of per-effect parameter rows in one extension-params page.
 pub const LIGHTING_EXTENSION_PARAM_CHUNK: usize = 8;
+/// Most bytes of an effect program one page carries.
+pub const LIGHTING_PROGRAM_CHUNK: usize = 128;
 
 macro_rules! wire_type {
     (@owned $item:item) => {
@@ -1808,6 +1810,63 @@ wire_type! {
 }
 
 wire_type! {
+    /// The effect program a board's extension effects run, as loaded.
+    pub struct LightingProgramStatus {
+        /// Largest program the board accepts, in bytes.
+        pub capacity: u16,
+        /// Length of the loaded program; `0` when none is loaded.
+        pub len: u16,
+        /// CRC-32 (IEEE) of the loaded program.
+        pub crc: u32,
+    }
+}
+
+wire_type! {
+    pub struct LightingProgramChunkRequest {
+        pub offset: u16,
+    }
+}
+
+wire_type! { @owned
+    /// Bytes of the loaded effect program from `offset`, with the length and
+    /// CRC-32 of the whole so a reader can tell a program changed under it.
+    pub struct LightingProgramChunk {
+        pub offset: u16,
+        pub total: u16,
+        pub crc: u32,
+        pub bytes: Vec<u8, LIGHTING_PROGRAM_CHUNK>,
+    }
+}
+
+impl MaxSize for LightingProgramChunk {
+    const POSTCARD_MAX_SIZE: usize = u16::POSTCARD_MAX_SIZE * 2
+        + u32::POSTCARD_MAX_SIZE
+        + crate::heapless_vec_max_size::<u8, LIGHTING_PROGRAM_CHUNK>();
+}
+
+wire_type! { @owned
+    /// Stages bytes of the next effect program at `offset`.
+    pub struct PutLightingProgramChunkRequest {
+        pub offset: u16,
+        pub bytes: Vec<u8, LIGHTING_PROGRAM_CHUNK>,
+    }
+}
+
+impl MaxSize for PutLightingProgramChunkRequest {
+    const POSTCARD_MAX_SIZE: usize =
+        u16::POSTCARD_MAX_SIZE + crate::heapless_vec_max_size::<u8, LIGHTING_PROGRAM_CHUNK>();
+}
+
+wire_type! {
+    /// Loads the first `len` staged bytes if their CRC-32 is `crc`; `len` `0`
+    /// unloads the program.
+    pub struct CommitLightingProgramRequest {
+        pub len: u16,
+        pub crc: u32,
+    }
+}
+
+wire_type! {
     /// Lighting-domain rejection carried inside Rynk's outer protocol result.
     pub enum LightingError {
         Unsupported,
@@ -1877,6 +1936,8 @@ pub type LightingRulesPageResult = LightingResult<LightingRulesPage>;
 pub type LightingFramePageResult = LightingResult<LightingFramePage>;
 pub type LightingReplicaStatusResult = LightingResult<LightingReplicaStatus>;
 pub type LightingUnitResult = LightingResult<()>;
+pub type LightingProgramStatusResult = LightingResult<LightingProgramStatus>;
+pub type LightingProgramChunkResult = LightingResult<LightingProgramChunk>;
 
 wire_type! {
     /// Best-effort invalidation marker. Hosts recover current authoritative
@@ -1959,6 +2020,10 @@ const _: () = {
     assert_endpoint_fits!(AbortLightingSceneReplaceRequest, LightingUnitResult);
     assert_endpoint_fits!(LightingFrameRequest, LightingFramePageResult);
     assert_endpoint_fits!((), LightingReplicaStatusResult);
+    assert_endpoint_fits!((), LightingProgramStatusResult);
+    assert_endpoint_fits!(LightingProgramChunkRequest, LightingProgramChunkResult);
+    assert_endpoint_fits!(PutLightingProgramChunkRequest, LightingUnitResult);
+    assert_endpoint_fits!(CommitLightingProgramRequest, LightingProgramStatusResult);
 };
 
 #[cfg(test)]

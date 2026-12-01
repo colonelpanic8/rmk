@@ -32,8 +32,8 @@ pub use rynk::RynkService as HostService;
 pub use rynk::install_lighting_runtime_conditional_scenes;
 #[cfg(all(feature = "rynk", feature = "lighting"))]
 pub use rynk::{
-    LightingReplicationStatus, PeripheralReplicaStatus, RYNK_LIGHTING_TRANSACTION_CAPACITY, RemoteFrame,
-    RemoteFramePort, RemoteFrameRequest, ReplicaDigests, ReplicationHealth, ReplicationMachineState,
+    LightingProgramStore, LightingReplicationStatus, PeripheralReplicaStatus, RYNK_LIGHTING_TRANSACTION_CAPACITY,
+    RemoteFrame, RemoteFramePort, RemoteFrameRequest, ReplicaDigests, ReplicationHealth, ReplicationMachineState,
     RynkLightingController, RynkLightingDescriptor, RynkLightingMailbox, RynkLightingReadback,
     StandardRynkLightingAdapter, install_lighting_rule, install_lighting_scenes,
 };

@@ -14,44 +14,46 @@ use rmk_types::protocol::rynk::command::{
     PutLightingExtendedRuntimeConditionalSceneChunk, PutLightingRuntimeConditionalSceneChunk,
 };
 use rmk_types::protocol::rynk::command::{
-    AbortLightingRuleReplace, BeginLightingRuleReplace, ClearLightingOverlay, CommitLightingRuleReplace,
-    GetLightingCapabilities, GetLightingCompiledSceneStatus, GetLightingCompiledScenes,
+    AbortLightingRuleReplace, BeginLightingRuleReplace, ClearLightingOverlay, CommitLightingProgram,
+    CommitLightingRuleReplace, GetLightingCapabilities, GetLightingCompiledSceneStatus, GetLightingCompiledScenes,
     GetLightingConditionalSceneStatus, GetLightingConditionalScenes, GetLightingExtension, GetLightingExtensionLayers,
     GetLightingExtensionNames, GetLightingExtensionParams, GetLightingFrame, GetLightingKeys, GetLightingLeds,
-    GetLightingOutputMode, GetLightingOutputs, GetLightingOverlay, GetLightingPhysicalKeys, GetLightingReplicaStatus,
-    GetLightingRoutes, GetLightingRuleStatus, GetLightingRules, GetLightingSceneStatus, GetLightingScenes,
-    GetLightingState, GetLightingZoneMemberships, GetLightingZones, PutLightingRuleChunk, SetLightingExtensionLayers,
-    SetLightingExtensionParam, SetLightingExtensionState, SetLightingLayerPolicy, SetLightingOutputMode,
-    SetLightingOverlay, SetLightingSceneCell, SetLightingState, SetLightingWakeLayers, UnsetLightingOverlay,
-    UnsetLightingSceneCell,
+    GetLightingOutputMode, GetLightingOutputs, GetLightingOverlay, GetLightingPhysicalKeys, GetLightingProgramChunk,
+    GetLightingProgramStatus, GetLightingReplicaStatus, GetLightingRoutes, GetLightingRuleStatus, GetLightingRules,
+    GetLightingSceneStatus, GetLightingScenes, GetLightingState, GetLightingZoneMemberships, GetLightingZones,
+    PutLightingProgramChunk, PutLightingRuleChunk, SetLightingExtensionLayers, SetLightingExtensionParam,
+    SetLightingExtensionState, SetLightingLayerPolicy, SetLightingOutputMode, SetLightingOverlay, SetLightingSceneCell,
+    SetLightingState, SetLightingWakeLayers, UnsetLightingOverlay, UnsetLightingSceneCell,
 };
 use rmk_types::protocol::rynk::{
     AbortLightingOverlayReplaceRequest, AbortLightingRuntimeConditionalSceneReplaceRequest,
     AbortLightingSceneReplaceRequest, BeginLightingOverlayReplaceRequest,
     BeginLightingRuntimeConditionalSceneReplaceRequest, BeginLightingSceneReplaceRequest, ClearLightingOverlayRequest,
-    CommitLightingOverlayReplaceRequest, CommitLightingRuntimeConditionalSceneReplaceRequest,
-    CommitLightingSceneReplaceRequest, LIGHTING_CONDITIONAL_SCENE_CHUNK_SIZE, LIGHTING_PAGE_SIZE,
-    LIGHTING_SCENE_CHUNK_SIZE, LIGHTING_ZONE_NAME_SIZE, LightingCapabilities, LightingCapabilitiesResult,
-    LightingCentralReplicaState, LightingCompiledSceneStatus, LightingCompiledSceneStatusResult,
-    LightingCompiledScenesPageResult, LightingConditionalSceneCell, LightingConditionalSceneStatus,
-    LightingConditionalSceneStatusResult, LightingConditionalScenesPage, LightingConditionalScenesPageResult,
-    LightingEffectFlags, LightingError, LightingExtensionLayersResult, LightingExtensionNamesPageResult,
-    LightingExtensionNamesRequest, LightingExtensionParamsPageResult, LightingExtensionParamsRequest,
-    LightingExtensionResult, LightingFeatureFlags, LightingFramePage, LightingFramePageResult, LightingFrameRequest,
-    LightingKeysPage, LightingKeysPageResult, LightingLed, LightingLedId, LightingLedsPage, LightingLedsPageResult,
-    LightingMatrixPosition, LightingNodeId, LightingOutput, LightingOutputCapabilities, LightingOutputCoverage,
-    LightingOutputModeStateResult, LightingOutputsPage, LightingOutputsPageResult, LightingOverlayCell,
-    LightingOverlayPageRequest, LightingOverlayPageResult, LightingOverlayTransaction,
-    LightingOverlayTransactionResult, LightingPageRequest, LightingPeripheralReplicaState, LightingPhysicalKey,
-    LightingPhysicalKeysPage, LightingPhysicalKeysPageResult, LightingPoint3, LightingReplicaDigests,
-    LightingReplicaStatus, LightingReplicaStatusResult, LightingReplicationHealth, LightingReplicationMachine,
-    LightingResult, LightingRgb8, LightingRoute, LightingRoutesPage, LightingRoutesPageResult, LightingRuleStatus,
-    LightingRuleStatusResult, LightingRulesPageResult, LightingRuntimeConditionalScenePageRequest,
+    CommitLightingOverlayReplaceRequest, CommitLightingProgramRequest,
+    CommitLightingRuntimeConditionalSceneReplaceRequest, CommitLightingSceneReplaceRequest,
+    LIGHTING_CONDITIONAL_SCENE_CHUNK_SIZE, LIGHTING_PAGE_SIZE, LIGHTING_PROGRAM_CHUNK, LIGHTING_SCENE_CHUNK_SIZE,
+    LIGHTING_ZONE_NAME_SIZE, LightingCapabilities, LightingCapabilitiesResult, LightingCentralReplicaState,
+    LightingCompiledSceneStatus, LightingCompiledSceneStatusResult, LightingCompiledScenesPageResult,
+    LightingConditionalSceneCell, LightingConditionalSceneStatus, LightingConditionalSceneStatusResult,
+    LightingConditionalScenesPage, LightingConditionalScenesPageResult, LightingEffectFlags, LightingError,
+    LightingExtensionLayersResult, LightingExtensionNamesPageResult, LightingExtensionNamesRequest,
+    LightingExtensionParamsPageResult, LightingExtensionParamsRequest, LightingExtensionResult, LightingFeatureFlags,
+    LightingFramePage, LightingFramePageResult, LightingFrameRequest, LightingKeysPage, LightingKeysPageResult,
+    LightingLed, LightingLedId, LightingLedsPage, LightingLedsPageResult, LightingMatrixPosition, LightingNodeId,
+    LightingOutput, LightingOutputCapabilities, LightingOutputCoverage, LightingOutputModeStateResult,
+    LightingOutputsPage, LightingOutputsPageResult, LightingOverlayCell, LightingOverlayPageRequest,
+    LightingOverlayPageResult, LightingOverlayTransaction, LightingOverlayTransactionResult, LightingPageRequest,
+    LightingPeripheralReplicaState, LightingPhysicalKey, LightingPhysicalKeysPage, LightingPhysicalKeysPageResult,
+    LightingPoint3, LightingProgramChunk, LightingProgramChunkRequest, LightingProgramChunkResult,
+    LightingProgramStatus, LightingProgramStatusResult, LightingReplicaDigests, LightingReplicaStatus,
+    LightingReplicaStatusResult, LightingReplicationHealth, LightingReplicationMachine, LightingResult, LightingRgb8,
+    LightingRoute, LightingRoutesPage, LightingRoutesPageResult, LightingRuleStatus, LightingRuleStatusResult,
+    LightingRulesPageResult, LightingRuntimeConditionalScenePageRequest,
     LightingRuntimeConditionalSceneTransactionResult, LightingScenePageRequest, LightingSceneStatus,
     LightingSceneStatusResult, LightingSceneTransactionResult, LightingScenesPageResult, LightingState,
     LightingStateResult, LightingUnitResult, LightingZone, LightingZoneId, LightingZoneMembershipsPage,
     LightingZoneMembershipsPageResult, LightingZonesPage, LightingZonesPageResult, PutLightingOverlayChunkRequest,
-    PutLightingRuleChunkRequest, PutLightingSceneChunkRequest, RynkError, RynkMessage,
+    PutLightingProgramChunkRequest, PutLightingRuleChunkRequest, PutLightingSceneChunkRequest, RynkError, RynkMessage,
     SetLightingExtensionLayersRequest, SetLightingExtensionParamRequest, SetLightingExtensionStateRequest,
     SetLightingLayerPolicyRequest, SetLightingOutputModeRequest, SetLightingOverlayRequest,
     SetLightingSceneCellRequest, SetLightingStateRequest, SetLightingWakeLayersRequest, UnsetLightingOverlayRequest,
@@ -67,8 +69,8 @@ use rmk_types::protocol::rynk::{
 };
 
 use super::super::lighting::{
-    RYNK_LIGHTING_TRANSACTION_CAPACITY, ReplicaDigests, ReplicationHealth, RynkLightingCommand, RynkLightingController,
-    RynkLightingReadback,
+    LightingProgramStore, RYNK_LIGHTING_TRANSACTION_CAPACITY, ReplicaDigests, ReplicationHealth, RynkLightingCommand,
+    RynkLightingController, RynkLightingReadback,
 };
 use super::super::{RynkService, RynkSession};
 use super::Handle;
@@ -1911,6 +1913,70 @@ impl Handle<PutLightingExtendedRuntimeConditionalSceneChunk> for RynkService<'_>
     }
 }
 
+fn program_store<'a>(service: &RynkService<'a>) -> LightingResult<&'a dyn LightingProgramStore> {
+    controller(service)?.program.ok_or(LightingError::Unsupported)
+}
+
+fn program_status(store: &dyn LightingProgramStore) -> LightingProgramStatus {
+    let (len, crc) = store.loaded();
+    LightingProgramStatus {
+        capacity: store.capacity(),
+        len,
+        crc,
+    }
+}
+
+impl Handle<GetLightingProgramStatus> for RynkService<'_> {
+    async fn handle(&self, _: ()) -> Result<LightingProgramStatusResult, RynkError> {
+        Ok(program_store(self).map(program_status))
+    }
+}
+
+impl Handle<GetLightingProgramChunk> for RynkService<'_> {
+    async fn handle(&self, req: LightingProgramChunkRequest) -> Result<LightingProgramChunkResult, RynkError> {
+        Ok(program_store(self).and_then(|store| {
+            let (total, crc) = store.loaded();
+            if req.offset > total {
+                return Err(LightingError::InvalidRequest);
+            }
+            let mut buffer = [0u8; LIGHTING_PROGRAM_CHUNK];
+            let copied = store.read(req.offset, &mut buffer).min(LIGHTING_PROGRAM_CHUNK);
+            let mut bytes = Vec::new();
+            let _ = bytes.extend_from_slice(&buffer[..copied]);
+            Ok(LightingProgramChunk {
+                offset: req.offset,
+                total,
+                crc,
+                bytes,
+            })
+        }))
+    }
+}
+
+impl Handle<PutLightingProgramChunk> for RynkService<'_> {
+    async fn handle(&self, req: PutLightingProgramChunkRequest) -> Result<LightingUnitResult, RynkError> {
+        Ok(program_store(self).and_then(|store| {
+            if store.stage(req.offset, &req.bytes) {
+                Ok(())
+            } else {
+                Err(LightingError::InvalidRequest)
+            }
+        }))
+    }
+}
+
+impl Handle<CommitLightingProgram> for RynkService<'_> {
+    async fn handle(&self, req: CommitLightingProgramRequest) -> Result<LightingProgramStatusResult, RynkError> {
+        Ok(program_store(self).and_then(|store| {
+            if store.commit(req.len, req.crc) {
+                Ok(program_status(store))
+            } else {
+                Err(LightingError::InvalidRequest)
+            }
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate alloc;
@@ -2159,6 +2225,130 @@ mod tests {
         assert!(state.active.is_none());
         assert_eq!(state.transaction_error(7), LightingError::TransactionExpired);
         assert_eq!(state.transaction_error(8), LightingError::InvalidTransaction);
+    }
+
+    /// A board store that accepts any bytes whose CRC field matches their length.
+    struct FakeProgramStore {
+        staged: core::cell::RefCell<[u8; 300]>,
+        loaded: core::cell::RefCell<(u16, u32)>,
+    }
+
+    impl LightingProgramStore for FakeProgramStore {
+        fn capacity(&self) -> u16 {
+            300
+        }
+        fn loaded(&self) -> (u16, u32) {
+            *self.loaded.borrow()
+        }
+        fn read(&self, offset: u16, out: &mut [u8]) -> usize {
+            let (len, _) = self.loaded();
+            let end = (len as usize).min(offset as usize + out.len());
+            let count = end.saturating_sub(offset as usize);
+            out[..count].copy_from_slice(&self.staged.borrow()[offset as usize..end]);
+            count
+        }
+        fn stage(&self, offset: u16, bytes: &[u8]) -> bool {
+            let end = offset as usize + bytes.len();
+            if end > 300 {
+                return false;
+            }
+            self.staged.borrow_mut()[offset as usize..end].copy_from_slice(bytes);
+            true
+        }
+        fn commit(&self, len: u16, crc: u32) -> bool {
+            if crc != len as u32 {
+                return false;
+            }
+            *self.loaded.borrow_mut() = (len, crc);
+            true
+        }
+    }
+
+    #[test]
+    fn program_endpoints_reach_the_board_store_and_answer_unsupported_without_one() {
+        block_on(async {
+            let mut behavior = BehaviorConfig::default();
+            let positional: PositionalConfig<1, 3> = PositionalConfig::default();
+            let mut data: KeymapData<1, 3, 1, 0> = KeymapData::new([[[KeyAction::No; 3]]]);
+            let keymap = KeyMap::new(&mut data, &mut behavior, &positional).await;
+            let mut config = RmkConfig::default();
+            config.lock_config.insecure = true;
+            let mailbox = RynkLightingMailbox::new();
+            let controller = RynkLightingController::new(&mailbox, descriptor(), 128);
+
+            let plain = RynkService::new(&keymap, &config).with_lighting(controller);
+            let plain_session = session();
+            assert_eq!(
+                call::<GetLightingProgramStatus>(&plain, &plain_session, &())
+                    .await
+                    .unwrap(),
+                Err(LightingError::Unsupported)
+            );
+            drop(plain_session);
+
+            let store = FakeProgramStore {
+                staged: core::cell::RefCell::new([0; 300]),
+                loaded: core::cell::RefCell::new((0, 0)),
+            };
+            let service = RynkService::new(&keymap, &config).with_lighting(controller.with_program_store(&store));
+            let session = session();
+            let first: Vec<u8, LIGHTING_PROGRAM_CHUNK> = Vec::from_slice(&[7; LIGHTING_PROGRAM_CHUNK]).unwrap();
+            let rest: Vec<u8, LIGHTING_PROGRAM_CHUNK> = Vec::from_slice(&[9; 22]).unwrap();
+            for (offset, bytes) in [(0, first), (LIGHTING_PROGRAM_CHUNK as u16, rest)] {
+                let put = PutLightingProgramChunkRequest { offset, bytes };
+                assert_eq!(
+                    call::<PutLightingProgramChunk>(&service, &session, &put).await.unwrap(),
+                    Ok(())
+                );
+            }
+            let past = PutLightingProgramChunkRequest {
+                offset: 290,
+                bytes: Vec::from_slice(&[1; 20]).unwrap(),
+            };
+            assert_eq!(
+                call::<PutLightingProgramChunk>(&service, &session, &past)
+                    .await
+                    .unwrap(),
+                Err(LightingError::InvalidRequest)
+            );
+
+            let refused = CommitLightingProgramRequest { len: 150, crc: 1 };
+            assert_eq!(
+                call::<CommitLightingProgram>(&service, &session, &refused)
+                    .await
+                    .unwrap(),
+                Err(LightingError::InvalidRequest)
+            );
+            let commit = CommitLightingProgramRequest { len: 150, crc: 150 };
+            let loaded = LightingProgramStatus {
+                capacity: 300,
+                len: 150,
+                crc: 150,
+            };
+            assert_eq!(
+                call::<CommitLightingProgram>(&service, &session, &commit)
+                    .await
+                    .unwrap(),
+                Ok(loaded)
+            );
+            assert_eq!(
+                call::<GetLightingProgramStatus>(&service, &session, &()).await.unwrap(),
+                Ok(loaded)
+            );
+
+            let tail = call::<GetLightingProgramChunk>(
+                &service,
+                &session,
+                &LightingProgramChunkRequest {
+                    offset: LIGHTING_PROGRAM_CHUNK as u16,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!((tail.total, tail.crc), (150, 150));
+            assert_eq!(&tail.bytes[..], &[9; 22]);
+        });
     }
 
     #[test]

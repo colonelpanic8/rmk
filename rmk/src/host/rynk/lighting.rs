@@ -251,6 +251,27 @@ pub trait LightingReplicationStatus {
     fn peripheral(&self, node: LightingNodeId) -> Option<PeripheralReplicaStatus>;
 }
 
+/// Board-provided store for the effect program its extension effects run.
+///
+/// RMK carries the bytes between the host and the board and nothing more:
+/// the format, validation, persistence and what runs it are the board's.
+/// Synchronous, like [`LightingReplicationStatus`]: the board keeps the
+/// program in a `static` and does any slow work (flash, the other half) from
+/// its own tasks after a commit.
+pub trait LightingProgramStore {
+    /// Largest program accepted, in bytes.
+    fn capacity(&self) -> u16;
+    /// Length and CRC-32 of the loaded program; `(0, 0)` when none is loaded.
+    fn loaded(&self) -> (u16, u32);
+    /// Copy loaded bytes from `offset` into `out`, returning how many were copied.
+    fn read(&self, offset: u16, out: &mut [u8]) -> usize;
+    /// Stage `bytes` at `offset` of the next program; `false` past capacity.
+    fn stage(&self, offset: u16, bytes: &[u8]) -> bool;
+    /// Load the first `len` staged bytes if their CRC-32 is `crc`, `len` `0`
+    /// unloading the program; `false` leaves the loaded program in place.
+    fn commit(&self, len: u16, crc: u32) -> bool;
+}
+
 #[derive(Clone, Copy)]
 pub struct RynkLightingDescriptor<'a> {
     pub topology_revision: u32,
@@ -278,6 +299,7 @@ pub struct RynkLightingController<'a> {
     pub(super) local_node: LightingNodeId,
     pub(super) remote_frames: Option<&'a RemoteFramePort>,
     pub(super) replication: Option<&'a dyn LightingReplicationStatus>,
+    pub(super) program: Option<&'a dyn LightingProgramStore>,
     mailbox: &'a RynkLightingMailbox,
 }
 
@@ -314,6 +336,7 @@ impl<'a> RynkLightingController<'a> {
             local_node: LightingNodeId(0),
             remote_frames: None,
             replication: None,
+            program: None,
             mailbox,
         }
     }
@@ -338,6 +361,13 @@ impl<'a> RynkLightingController<'a> {
     /// machine and peripheral halves are absent rather than fabricated.
     pub const fn with_replication_status(mut self, status: &'a dyn LightingReplicationStatus) -> Self {
         self.replication = Some(status);
+        self
+    }
+
+    /// Wire the board's effect-program store. Without it, every program
+    /// endpoint answers `Unsupported`.
+    pub const fn with_program_store(mut self, store: &'a dyn LightingProgramStore) -> Self {
+        self.program = Some(store);
         self
     }
 
