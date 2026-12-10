@@ -85,6 +85,8 @@ GetLightingRuntimeConditionalScenes reply                     04 26 09 01 01 0e 
 GetLightingRuntimeConditionalScenes request                   05 26 09 01 09 01 00
 GetLightingSceneStatus reply                                  04 12 09 01 01 07 09 80 02 01 01 08 00
 GetLightingSceneStatus request                                04 12 09 01 00
+GetLightingSceneStyleStatus reply                             04 5a 09 01 01 04 2a 40 0c 00
+GetLightingSceneStyleStatus request                           04 5a 09 01 00
 GetLightingScenes reply                                       04 13 09 01 01 06 09 01 01 02 2a 04 07 08 09 00
 GetLightingScenes request                                     05 13 09 01 09 01 00
 GetLightingState reply                                        04 02 09 01 01 0b 09 01 c8 01 0a 14 1e 28 01 01 00
@@ -120,6 +122,7 @@ SetLightingOverlay outer Err(Locked)                          06 0a 09 01 01 07 
 SetLightingOverlay reply                                      04 0a 09 01 01 0b 09 01 c8 01 0a 14 1e 28 01 01 00
 SetLightingOverlay request                                    12 0a 09 01 09 2a 01 01 02 03 e8 07 fa 01 32 01 88 27 00
 SetLightingSceneCell inner Err(SceneFull)                     04 14 09 01 05 01 0d 80 02 00
+SetLightingSceneCell inner Err(SceneStyleFull)                04 14 09 01 04 01 12 40 00
 SetLightingSceneCell inner Err(UnknownLayer)                  04 14 09 01 04 01 0c c8 00
 SetLightingSceneCell reply                                    04 14 09 01 01 0b 09 01 c8 01 0a 14 1e 28 01 01 00
 SetLightingSceneCell request                                  07 14 09 01 09 02 2a 04 07 08 09 00

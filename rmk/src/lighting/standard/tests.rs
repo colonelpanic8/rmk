@@ -2057,12 +2057,13 @@ fn rejected_scene_mutations_leave_capacity_and_pool_state_unchanged() {
     let before_pool = at_pool_capacity;
     assert_eq!(
         at_pool_capacity.set(scene_cell(0, SCENE_STYLE_CAP as u16, Rgb8::new(0, 1, 0))),
-        Err(StandardError::SceneFull {
+        Err(StandardError::SceneStyleFull {
             capacity: SCENE_STYLE_CAP,
         })
     );
     assert_eq!(at_pool_capacity, before_pool);
     assert_eq!(at_pool_capacity.pool, before_pool.pool);
+    assert_eq!(at_pool_capacity.style_len(), SCENE_STYLE_CAP);
 }
 
 #[test]

@@ -197,6 +197,7 @@ pub struct StandardState {
     pub background: BackgroundState,
     pub overlay_len: usize,
     pub scene_len: usize,
+    pub scene_style_len: usize,
     pub scene_policy: LayerPolicy,
     pub runtime_conditional_scene_len: usize,
     /// What the LEDs are currently showing. `None` until the output accepts
@@ -533,6 +534,9 @@ pub enum StandardError {
         current: u32,
     },
     SceneFull {
+        capacity: usize,
+    },
+    SceneStyleFull {
         capacity: usize,
     },
     SceneSlotOutOfRange {

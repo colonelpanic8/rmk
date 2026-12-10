@@ -192,6 +192,11 @@ impl<const CAP: usize> SceneTable<CAP> {
         self.len
     }
 
+    /// Distinct effects currently held in the scene style pool.
+    pub const fn style_len(&self) -> usize {
+        self.pool.len()
+    }
+
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -216,7 +221,7 @@ impl<const CAP: usize> SceneTable<CAP> {
         }
         // Interning first means a full pool declines before anything is
         // mutated, so a rejected set leaves the table exactly as it was.
-        let style = self.pool.intern(cell.effect).ok_or(StandardError::SceneFull {
+        let style = self.pool.intern(cell.effect).ok_or(StandardError::SceneStyleFull {
             capacity: SCENE_STYLE_CAP,
         })?;
         let interned = InternedSceneCell {

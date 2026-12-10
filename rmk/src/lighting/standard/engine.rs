@@ -207,6 +207,7 @@ impl<'scenes, Extension, Status, const N: usize, const OVERLAY_CAP: usize, const
             background: self.background.state(),
             overlay_len: self.overlay.active_len(),
             scene_len: self.scenes.len(),
+            scene_style_len: self.scenes.style_len(),
             scene_policy: self.scenes.policy(),
             runtime_conditional_scene_len: self.runtime_conditional_scenes.len(),
             presented: self.presented,
@@ -551,6 +552,14 @@ impl<'scenes, Extension, Status, const N: usize, const OVERLAY_CAP: usize, const
             });
         }
         self.check_revision(replace.expected_revision)?;
+        let mut styles = StylePool::new();
+        for cell in &replace.cells[..replace.len] {
+            if styles.intern(cell.effect).is_none() {
+                return Err(StandardError::SceneStyleFull {
+                    capacity: SCENE_STYLE_CAP,
+                });
+            }
+        }
         let replace = self.scene_replace.take().expect("checked above");
         self.scenes.clear();
         for cell in &replace.cells[..replace.len] {

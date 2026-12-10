@@ -20,10 +20,11 @@ use rmk_types::protocol::rynk::command::{
     GetLightingExtensionNames, GetLightingExtensionParams, GetLightingFrame, GetLightingKeys, GetLightingLeds,
     GetLightingOutputMode, GetLightingOutputs, GetLightingOverlay, GetLightingPhysicalKeys, GetLightingProgramChunk,
     GetLightingProgramStatus, GetLightingReplicaStatus, GetLightingRoutes, GetLightingRuleStatus, GetLightingRules,
-    GetLightingSceneStatus, GetLightingScenes, GetLightingState, GetLightingZoneMemberships, GetLightingZones,
-    PutLightingProgramChunk, PutLightingRuleChunk, SetLightingExtensionLayers, SetLightingExtensionParam,
-    SetLightingExtensionState, SetLightingLayerPolicy, SetLightingOutputMode, SetLightingOverlay, SetLightingSceneCell,
-    SetLightingState, SetLightingWakeLayers, UnsetLightingOverlay, UnsetLightingSceneCell,
+    GetLightingSceneStatus, GetLightingSceneStyleStatus, GetLightingScenes, GetLightingState,
+    GetLightingZoneMemberships, GetLightingZones, PutLightingProgramChunk, PutLightingRuleChunk,
+    SetLightingExtensionLayers, SetLightingExtensionParam, SetLightingExtensionState, SetLightingLayerPolicy,
+    SetLightingOutputMode, SetLightingOverlay, SetLightingSceneCell, SetLightingState, SetLightingWakeLayers,
+    UnsetLightingOverlay, UnsetLightingSceneCell,
 };
 use rmk_types::protocol::rynk::{
     AbortLightingOverlayReplaceRequest, AbortLightingRuntimeConditionalSceneReplaceRequest,
@@ -50,10 +51,11 @@ use rmk_types::protocol::rynk::{
     LightingRoute, LightingRoutesPage, LightingRoutesPageResult, LightingRuleStatus, LightingRuleStatusResult,
     LightingRulesPageResult, LightingRuntimeConditionalScenePageRequest,
     LightingRuntimeConditionalSceneTransactionResult, LightingScenePageRequest, LightingSceneStatus,
-    LightingSceneStatusResult, LightingSceneTransactionResult, LightingScenesPageResult, LightingState,
-    LightingStateResult, LightingUnitResult, LightingZone, LightingZoneId, LightingZoneMembershipsPage,
-    LightingZoneMembershipsPageResult, LightingZonesPage, LightingZonesPageResult, PutLightingOverlayChunkRequest,
-    PutLightingProgramChunkRequest, PutLightingRuleChunkRequest, PutLightingSceneChunkRequest, RynkError, RynkMessage,
+    LightingSceneStatusResult, LightingSceneStyleStatus, LightingSceneStyleStatusResult,
+    LightingSceneTransactionResult, LightingScenesPageResult, LightingState, LightingStateResult, LightingUnitResult,
+    LightingZone, LightingZoneId, LightingZoneMembershipsPage, LightingZoneMembershipsPageResult, LightingZonesPage,
+    LightingZonesPageResult, PutLightingOverlayChunkRequest, PutLightingProgramChunkRequest,
+    PutLightingRuleChunkRequest, PutLightingSceneChunkRequest, RynkError, RynkMessage,
     SetLightingExtensionLayersRequest, SetLightingExtensionParamRequest, SetLightingExtensionStateRequest,
     SetLightingLayerPolicyRequest, SetLightingOutputModeRequest, SetLightingOverlayRequest,
     SetLightingSceneCellRequest, SetLightingStateRequest, SetLightingWakeLayersRequest, UnsetLightingOverlayRequest,
@@ -294,6 +296,7 @@ impl Handle<GetLightingSceneStatus> for RynkService<'_> {
                 Ok(RynkLightingReadback::SceneStatus {
                     revision,
                     scene_len,
+                    style_len: _,
                     policy,
                 }) => Ok(LightingSceneStatus {
                     revision,
@@ -301,6 +304,26 @@ impl Handle<GetLightingSceneStatus> for RynkService<'_> {
                     scene_len,
                     policy,
                     chunk_capacity: LIGHTING_SCENE_CHUNK_SIZE as u8,
+                }),
+                Ok(_) => Err(LightingError::InvalidRequest),
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        };
+        Ok(result)
+    }
+}
+
+impl Handle<GetLightingSceneStyleStatus> for RynkService<'_> {
+    async fn handle(&self, _: ()) -> Result<LightingSceneStyleStatusResult, RynkError> {
+        let result = match scene_controller(self) {
+            Ok(controller) => match controller.request(RynkLightingCommand::ReadSceneStatus).await {
+                Ok(RynkLightingReadback::SceneStatus {
+                    revision, style_len, ..
+                }) => Ok(LightingSceneStyleStatus {
+                    revision,
+                    capacity: crate::lighting::standard::SCENE_STYLE_CAP as u16,
+                    style_len,
                 }),
                 Ok(_) => Err(LightingError::InvalidRequest),
                 Err(error) => Err(error),
@@ -2764,6 +2787,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(status, Err(LightingError::Unsupported));
+            let style_status =
+                call::<rmk_types::protocol::rynk::command::GetLightingSceneStyleStatus>(&service, &session, &())
+                    .await
+                    .unwrap();
+            assert_eq!(style_status, Err(LightingError::Unsupported));
             let set = call::<rmk_types::protocol::rynk::command::SetLightingSceneCell>(
                 &service,
                 &session,
@@ -3560,6 +3588,252 @@ mod tests {
                     message,
                     FlashOperationMessage::LightingRuleShard { index: 0, rules } if !rules.is_empty()
                 )));
+            }
+        });
+    }
+
+    #[test]
+    fn scene_style_status_tracks_distinct_styles_and_refuses_pool_overflow() {
+        use embassy_futures::select::{Either3, select3};
+        use rmk_types::protocol::rynk::command::{
+            BeginLightingSceneReplace, CommitLightingSceneReplace, GetLightingSceneStatus, GetLightingSceneStyleStatus,
+            PutLightingSceneChunk, SetLightingSceneCell,
+        };
+        use rmk_types::protocol::rynk::{
+            BeginLightingSceneReplaceRequest, CommitLightingSceneReplaceRequest, LightingEffect, LightingRgb8,
+            LightingSceneCell, PutLightingSceneChunkRequest, SetLightingSceneCellRequest,
+        };
+
+        use crate::lighting::standard::SCENE_STYLE_CAP;
+        use crate::lighting::{
+            BackgroundState, EmptySource, LayerPolicy, LayerScenes, LightingContext, LightingEngine, LightingMailbox,
+            StandardCommand, StandardError, StandardLightingEngine, StandardReply,
+        };
+
+        const SCENE_CAP: usize = SCENE_STYLE_CAP + 4;
+        const LAYERS: usize = 34;
+
+        fn colored_cell(layer: u8, led_id: u16, shade: u8) -> LightingSceneCell {
+            LightingSceneCell {
+                layer,
+                led_id: LightingLedId(led_id),
+                effect: LightingEffect::Solid {
+                    color: LightingRgb8 { r: shade, g: 1, b: 2 },
+                },
+            }
+        }
+
+        block_on(async {
+            let mut behavior = BehaviorConfig::default();
+            let positional: PositionalConfig<1, 3> = PositionalConfig::default();
+            let mut data: KeymapData<1, 3, LAYERS, 0> = KeymapData::new([[[KeyAction::No; 3]]; LAYERS]);
+            let keymap = KeyMap::new(&mut data, &mut behavior, &positional).await;
+            let mut config = RmkConfig::default();
+            config.lock_config.insecure = true;
+            let mailbox = RynkLightingMailbox::new();
+            let service = RynkService::new(&keymap, &config).with_lighting(
+                RynkLightingController::new(&mailbox, descriptor(), 8).with_scene_capacity(SCENE_CAP as u16),
+            );
+            let session = session();
+
+            let core = LightingMailbox::<StandardCommand<2, SCENE_CAP>, StandardReply, StandardError, 1>::new();
+            let mut adapter = super::super::super::lighting::StandardRynkLightingAdapter::<2, 1, SCENE_CAP>::new(
+                &mailbox,
+                &core,
+                descriptor().topology,
+            );
+            let mut engine: StandardLightingEngine<'static, EmptySource, EmptySource, 2, 2, SCENE_CAP> =
+                StandardLightingEngine::new(
+                    BackgroundState::default(),
+                    LayerScenes {
+                        scenes: &COMPILED_LAYERS,
+                        policy: LayerPolicy::ActiveStack,
+                    },
+                    EmptySource,
+                    EmptySource,
+                );
+
+            let client = async {
+                let initial = call::<GetLightingSceneStyleStatus>(&service, &session, &())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(initial.capacity, SCENE_STYLE_CAP as u16);
+                assert_eq!(initial.style_len, 0);
+
+                // Two cells sharing one style use 2 scene cells and 1 style slot.
+                let mut rev = initial.revision;
+                for (layer, led) in [(0, 10), (0, 42)] {
+                    let state = call::<SetLightingSceneCell>(
+                        &service,
+                        &session,
+                        &SetLightingSceneCellRequest {
+                            expected_revision: rev,
+                            cell: colored_cell(layer, led, 0),
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    rev = state.revision;
+                }
+                let scene_status = call::<GetLightingSceneStatus>(&service, &session, &())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let style_status = call::<GetLightingSceneStyleStatus>(&service, &session, &())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(scene_status.scene_len, 2);
+                assert_eq!(style_status.revision, rev);
+                assert_eq!(style_status.capacity, SCENE_STYLE_CAP as u16);
+                assert_eq!(style_status.style_len, 1);
+
+                // Fill the remaining SCENE_STYLE_CAP - 1 distinct styles.
+                for idx in 1..SCENE_STYLE_CAP {
+                    let layer = ((idx + 1) / 2) as u8;
+                    let led = if (idx + 1) % 2 == 0 { 10 } else { 42 };
+                    let state = call::<SetLightingSceneCell>(
+                        &service,
+                        &session,
+                        &SetLightingSceneCellRequest {
+                            expected_revision: rev,
+                            cell: colored_cell(layer, led, idx as u8),
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    rev = state.revision;
+                }
+                let full_status = call::<GetLightingSceneStyleStatus>(&service, &session, &())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(full_status.style_len, SCENE_STYLE_CAP as u16);
+
+                // One more distinct style is refused with SceneStyleFull (not SceneFull),
+                // even though the cell table still has room.
+                let overflow = call::<SetLightingSceneCell>(
+                    &service,
+                    &session,
+                    &SetLightingSceneCellRequest {
+                        expected_revision: rev,
+                        cell: colored_cell(33, 10, 200),
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    overflow,
+                    Err(LightingError::SceneStyleFull {
+                        capacity: SCENE_STYLE_CAP as u16,
+                    })
+                );
+
+                // Reusing an existing style still succeeds while cell capacity remains.
+                let reused = call::<SetLightingSceneCell>(
+                    &service,
+                    &session,
+                    &SetLightingSceneCellRequest {
+                        expected_revision: rev,
+                        cell: colored_cell(33, 10, 0),
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                rev = reused.revision;
+
+                // Bulk replace with SCENE_STYLE_CAP + 1 distinct styles also refuses with SceneStyleFull.
+                let tx = call::<BeginLightingSceneReplace>(
+                    &service,
+                    &session,
+                    &BeginLightingSceneReplaceRequest {
+                        expected_revision: rev,
+                        cell_count: (SCENE_STYLE_CAP + 1) as u16,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                let mut offset = 0usize;
+                let mut last_err = None;
+                while offset <= SCENE_STYLE_CAP {
+                    let mut cells = Vec::new();
+                    let end = (offset + LIGHTING_SCENE_CHUNK_SIZE).min(SCENE_STYLE_CAP + 1);
+                    for i in offset..end {
+                        let layer = (i / 2) as u8;
+                        let led = if i % 2 == 0 { 10 } else { 42 };
+                        cells.push(colored_cell(layer, led, i as u8)).unwrap();
+                    }
+                    let reply = call::<PutLightingSceneChunk>(
+                        &service,
+                        &session,
+                        &PutLightingSceneChunkRequest {
+                            transaction_id: tx.id,
+                            offset: offset as u16,
+                            cells,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    if let Err(err) = reply {
+                        last_err = Some(err);
+                        break;
+                    }
+                    offset = end;
+                }
+                if last_err.is_none() {
+                    let committed = call::<CommitLightingSceneReplace>(
+                        &service,
+                        &session,
+                        &CommitLightingSceneReplaceRequest { transaction_id: tx.id },
+                    )
+                    .await
+                    .unwrap();
+                    last_err = committed.err();
+                }
+                assert_eq!(
+                    last_err,
+                    Some(LightingError::SceneStyleFull {
+                        capacity: SCENE_STYLE_CAP as u16,
+                    })
+                );
+            };
+
+            let adapter_loop = async {
+                loop {
+                    adapter.process_next().await;
+                }
+            };
+            let context = LightingContext::default();
+            let engine_loop = async {
+                loop {
+                    let (id, command) = core.receive_request().await;
+                    let result = engine.handle_command(0, command, &context).map(|outcome| outcome.reply);
+                    core.publish_reply(id, result);
+                }
+            };
+            let flash_drain = async {
+                #[cfg(feature = "storage")]
+                loop {
+                    let _ = crate::storage::receive_flash_message().await;
+                }
+                #[cfg(not(feature = "storage"))]
+                core::future::pending::<()>().await
+            };
+
+            match select3(
+                client,
+                adapter_loop,
+                embassy_futures::join::join(engine_loop, flash_drain),
+            )
+            .await
+            {
+                Either3::First(()) => {}
+                _ => panic!("service loops must not finish"),
             }
         });
     }

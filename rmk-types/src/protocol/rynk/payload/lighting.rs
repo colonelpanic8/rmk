@@ -589,6 +589,20 @@ pub struct LightingSceneStatus {
 }
 
 wire_type! {
+    /// Distinct-effect style pool limits and current occupancy for the mutable
+    /// layer-scene table. Kept in its own endpoint so [`LightingSceneStatus`]'s
+    /// postcard layout stays unchanged for existing hosts.
+    pub struct LightingSceneStyleStatus {
+        /// Current [`LightingState::revision`]; scene mutations advance it.
+        pub revision: u32,
+        /// Maximum distinct effects the scene style pool holds at once.
+        pub capacity: u16,
+        /// Distinct effects currently held in the scene style pool.
+        pub style_len: u16,
+    }
+}
+
+wire_type! {
     /// Occupancy of the immutable board-compiled layer-scene source.
     ///
     /// This source is distinct from [`LightingSceneStatus`]'s mutable table
@@ -1898,6 +1912,8 @@ wire_type! {
         NodeUnavailable { node: LightingNodeId },
         /// A rule names a predicate tag this firmware cannot parse.
         UnknownPredicate { tag: u8 },
+        /// The scene table's distinct-effect style pool is full.
+        SceneStyleFull { capacity: u16 },
     }
 }
 
@@ -1915,6 +1931,7 @@ pub type LightingRoutesPageResult = LightingResult<LightingRoutesPage>;
 pub type LightingOverlayPageResult = LightingResult<LightingOverlayPage>;
 pub type LightingOverlayTransactionResult = LightingResult<LightingOverlayTransaction>;
 pub type LightingSceneStatusResult = LightingResult<LightingSceneStatus>;
+pub type LightingSceneStyleStatusResult = LightingResult<LightingSceneStyleStatus>;
 pub type LightingScenesPageResult = LightingResult<LightingScenesPage>;
 pub type LightingCompiledSceneStatusResult = LightingResult<LightingCompiledSceneStatus>;
 pub type LightingCompiledScenesPageResult = LightingResult<LightingCompiledScenesPage>;
@@ -2024,6 +2041,7 @@ const _: () = {
     assert_endpoint_fits!(LightingProgramChunkRequest, LightingProgramChunkResult);
     assert_endpoint_fits!(PutLightingProgramChunkRequest, LightingUnitResult);
     assert_endpoint_fits!(CommitLightingProgramRequest, LightingProgramStatusResult);
+    assert_endpoint_fits!((), LightingSceneStyleStatusResult);
 };
 
 #[cfg(test)]
@@ -2136,6 +2154,11 @@ mod tests {
             policy: LightingLayerPolicy::ActiveStack,
             chunk_capacity: LIGHTING_SCENE_CHUNK_SIZE as u8,
         });
+        round_trip(&LightingSceneStyleStatus {
+            revision: u32::MAX,
+            capacity: 64,
+            style_len: 12,
+        });
         round_trip(&LightingCompiledSceneStatus {
             topology_revision: u32::MAX,
             scene_len: 12,
@@ -2148,6 +2171,7 @@ mod tests {
         });
         round_trip(&LightingError::UnknownLayer { layer: 9 });
         round_trip(&LightingError::SceneFull { capacity: 256 });
+        round_trip(&LightingError::SceneStyleFull { capacity: 64 });
     }
 
     #[test]
