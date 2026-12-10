@@ -40,16 +40,17 @@ use rmk_types::protocol::rynk::{
     LightingRoutesPage, LightingRule, LightingRuleStatus, LightingRulesPage,
     LightingRuntimeConditionalScenePageRequest, LightingRuntimeConditionalSceneStatus,
     LightingRuntimeConditionalSceneTransaction, LightingRuntimeConditionalScenesPage, LightingScenePageRequest,
-    LightingSceneStatus, LightingSceneTransaction, LightingScenesPage, LightingState, LightingZone, LightingZoneId,
-    LightingZoneMembershipsPage, LightingZonesPage, LockStatus, MatrixState, PeripheralStatus, ProtocolVersion,
-    PutLightingAdvancedRuntimeConditionalSceneChunkRequest, PutLightingExtendedRuntimeConditionalSceneChunkRequest,
-    PutLightingOverlayChunkRequest, PutLightingProgramChunkRequest, PutLightingRuleChunkRequest,
-    PutLightingRuntimeConditionalSceneChunkRequest, PutLightingSceneChunkRequest, SetComboBulkRequest, SetComboRequest,
-    SetEncoderRequest, SetForkRequest, SetKeyRequest, SetKeymapBulkRequest, SetLightingExtensionLayersRequest,
-    SetLightingExtensionParamRequest, SetLightingExtensionStateRequest, SetLightingLayerPolicyRequest,
-    SetLightingOutputModeRequest, SetLightingOverlayRequest, SetLightingSceneCellRequest, SetLightingStateRequest,
-    SetMacroRequest, SetMorseBulkRequest, SetMorseRequest, SplitCentralLatencyPolicy, SplitCentralLatencyState,
-    StorageResetMode, UnsetLightingOverlayRequest, UnsetLightingSceneCellRequest, command,
+    LightingSceneStatus, LightingSceneStyleStatus, LightingSceneTransaction, LightingScenesPage, LightingState,
+    LightingZone, LightingZoneId, LightingZoneMembershipsPage, LightingZonesPage, LockStatus, MatrixState,
+    PeripheralStatus, ProtocolVersion, PutLightingAdvancedRuntimeConditionalSceneChunkRequest,
+    PutLightingExtendedRuntimeConditionalSceneChunkRequest, PutLightingOverlayChunkRequest,
+    PutLightingProgramChunkRequest, PutLightingRuleChunkRequest, PutLightingRuntimeConditionalSceneChunkRequest,
+    PutLightingSceneChunkRequest, SetComboBulkRequest, SetComboRequest, SetEncoderRequest, SetForkRequest,
+    SetKeyRequest, SetKeymapBulkRequest, SetLightingExtensionLayersRequest, SetLightingExtensionParamRequest,
+    SetLightingExtensionStateRequest, SetLightingLayerPolicyRequest, SetLightingOutputModeRequest,
+    SetLightingOverlayRequest, SetLightingSceneCellRequest, SetLightingStateRequest, SetMacroRequest,
+    SetMorseBulkRequest, SetMorseRequest, SplitCentralLatencyPolicy, SplitCentralLatencyState, StorageResetMode,
+    UnsetLightingOverlayRequest, UnsetLightingSceneCellRequest, command,
 };
 #[cfg(feature = "alloc")]
 use rmk_types::protocol::rynk::{RYNK_HEADER_SIZE, RynkError, max_wire_size};
@@ -597,6 +598,14 @@ impl Client {
     pub async fn get_lighting_scene_status(&self) -> Result<LightingSceneStatus, RynkHostError> {
         self.require_lighting(Cmd::GetLightingSceneStatus)?;
         Self::flatten_lighting(self.request::<command::GetLightingSceneStatus>(&()).await?)
+    }
+
+    /// Read scene distinct-effect style pool limits and occupancy. Older
+    /// firmware answers `UnknownCmd`; firmware without a scene table rejects
+    /// with `Unsupported`.
+    pub async fn get_lighting_scene_style_status(&self) -> Result<LightingSceneStyleStatus, RynkHostError> {
+        self.require_lighting(Cmd::GetLightingSceneStyleStatus)?;
+        Self::flatten_lighting(self.request::<command::GetLightingSceneStyleStatus>(&()).await?)
     }
 
     /// Read one page of stored scene cells, pinned to a state revision.

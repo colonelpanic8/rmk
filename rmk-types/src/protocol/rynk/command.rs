@@ -53,14 +53,14 @@ use crate::protocol::rynk::{
     LightingRoutesPageResult, LightingRuleStatusResult, LightingRulesPageResult,
     LightingRuntimeConditionalScenePageRequest, LightingRuntimeConditionalSceneStatusResult,
     LightingRuntimeConditionalSceneTransactionResult, LightingRuntimeConditionalScenesPageResult,
-    LightingScenePageRequest, LightingSceneStatusResult, LightingSceneTransactionResult, LightingScenesPageResult,
-    LightingStateResult, LightingUnitResult, LightingZoneMembershipsPageResult, LightingZonesPageResult,
-    PutLightingAdvancedRuntimeConditionalSceneChunkRequest, PutLightingOverlayChunkRequest,
-    PutLightingProgramChunkRequest, PutLightingRuleChunkRequest, PutLightingRuntimeConditionalSceneChunkRequest,
-    PutLightingSceneChunkRequest, SetLightingExtensionLayersRequest, SetLightingExtensionParamRequest,
-    SetLightingExtensionStateRequest, SetLightingLayerPolicyRequest, SetLightingOutputModeRequest,
-    SetLightingOverlayRequest, SetLightingSceneCellRequest, SetLightingStateRequest, SetLightingWakeLayersRequest,
-    UnsetLightingOverlayRequest, UnsetLightingSceneCellRequest,
+    LightingScenePageRequest, LightingSceneStatusResult, LightingSceneStyleStatusResult,
+    LightingSceneTransactionResult, LightingScenesPageResult, LightingStateResult, LightingUnitResult,
+    LightingZoneMembershipsPageResult, LightingZonesPageResult, PutLightingAdvancedRuntimeConditionalSceneChunkRequest,
+    PutLightingOverlayChunkRequest, PutLightingProgramChunkRequest, PutLightingRuleChunkRequest,
+    PutLightingRuntimeConditionalSceneChunkRequest, PutLightingSceneChunkRequest, SetLightingExtensionLayersRequest,
+    SetLightingExtensionParamRequest, SetLightingExtensionStateRequest, SetLightingLayerPolicyRequest,
+    SetLightingOutputModeRequest, SetLightingOverlayRequest, SetLightingSceneCellRequest, SetLightingStateRequest,
+    SetLightingWakeLayersRequest, UnsetLightingOverlayRequest, UnsetLightingSceneCellRequest,
 };
 #[cfg(all(feature = "_ble", feature = "split"))]
 use crate::protocol::rynk::{SplitCentralLatencyPolicy, SplitCentralLatencyState};
@@ -590,6 +590,11 @@ endpoints! {
     /// contents are refused, leaving the loaded one in place.
     #[cfg(feature = "lighting")]
     CommitLightingProgram = 0x0959: CommitLightingProgramRequest => LightingProgramStatusResult;
+    /// Distinct-effect style pool limits and occupancy for layer scenes.
+    /// Separate from `GetLightingSceneStatus` so its wire layout stays stable;
+    /// older firmware answers `UnknownCmd`.
+    #[cfg(feature = "lighting")]
+    GetLightingSceneStyleStatus = 0x095A: () => LightingSceneStyleStatusResult;
 }
 
 // Define topics: `Name = value: Payload;`

@@ -533,6 +533,7 @@ pub enum RynkLightingReadback {
     SceneStatus {
         revision: u32,
         scene_len: u16,
+        style_len: u16,
         policy: LightingLayerPolicy,
     },
     RuntimeConditionalSceneStatus {
@@ -1219,6 +1220,7 @@ impl<'a, const OVERLAY_CAPACITY: usize, const CORE_COMMAND_CAPACITY: usize, cons
                 return Ok(RynkLightingReadback::SceneStatus {
                     revision: state.revision,
                     scene_len: state.scene_len.min(u16::MAX as usize) as u16,
+                    style_len: state.scene_style_len.min(u16::MAX as usize) as u16,
                     policy: policy_to_wire(state.scene_policy),
                 });
             }
@@ -2556,6 +2558,9 @@ fn map_standard_error(error: StandardError, capacity: usize) -> LightingError {
         StandardError::ReplicaSlot(_) => LightingError::Unsupported,
         StandardError::Render(_) => LightingError::Unsupported,
         StandardError::SceneFull { capacity } => LightingError::SceneFull {
+            capacity: capacity.min(u16::MAX as usize) as u16,
+        },
+        StandardError::SceneStyleFull { capacity } => LightingError::SceneStyleFull {
             capacity: capacity.min(u16::MAX as usize) as u16,
         },
         StandardError::SceneSlotOutOfRange { .. } | StandardError::InvalidSceneRequest => LightingError::InvalidRequest,

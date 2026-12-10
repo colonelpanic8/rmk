@@ -434,6 +434,8 @@ impl<'a> RynkService<'a> {
             Cmd::PutLightingProgramChunk => serve::<command::PutLightingProgramChunk, _>(self, msg).await,
             #[cfg(feature = "lighting")]
             Cmd::CommitLightingProgram => serve::<command::CommitLightingProgram, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingSceneStyleStatus => serve::<command::GetLightingSceneStyleStatus, _>(self, msg).await,
             #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
             Cmd::BeginLightingExtendedRuntimeConditionalSceneReplace => {
                 serve::<command::BeginLightingExtendedRuntimeConditionalSceneReplace, _>(self, msg).await

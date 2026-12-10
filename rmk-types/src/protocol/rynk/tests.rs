@@ -2525,6 +2525,30 @@ fn lighting_wire_frames_locked() {
             )
         ),
         (
+            "GetLightingSceneStyleStatus request",
+            encode_frame(Cmd::GetLightingSceneStyleStatus, SEQ, &())
+        ),
+        (
+            "GetLightingSceneStyleStatus reply",
+            encode_frame(
+                Cmd::GetLightingSceneStyleStatus,
+                SEQ,
+                &Ok::<LightingSceneStyleStatusResult, RynkError>(Ok(LightingSceneStyleStatus {
+                    revision: 42,
+                    capacity: 64,
+                    style_len: 12,
+                }))
+            )
+        ),
+        (
+            "SetLightingSceneCell inner Err(SceneStyleFull)",
+            encode_frame(
+                Cmd::SetLightingSceneCell,
+                SEQ,
+                &Ok::<LightingStateResult, RynkError>(Err(LightingError::SceneStyleFull { capacity: 64 }))
+            )
+        ),
+        (
             "LightingChange topic",
             encode_frame(Cmd::LightingChange, 0, &LightingChanged)
         ),
