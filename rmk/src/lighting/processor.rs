@@ -1,14 +1,16 @@
 //! RMK event, command, deadline, and output integration for lighting.
 
 use core::cell::Cell;
+use core::future::{Future, poll_fn};
 use core::num::NonZeroU32;
 
 use embassy_futures::select::{Either3, Either4, select3, select4};
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
-use embassy_sync::channel::Channel;
+use embassy_sync::channel::{Channel, TrySendError};
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Instant, Timer};
+use futures::future::Either;
 use rmk_types::action::LightAction;
 
 use super::service::{
@@ -58,18 +60,28 @@ impl<Command, Reply, Error, const CAPACITY: usize> LightingMailbox<Command, Repl
     }
 
     /// Submit one command and wait for authoritative service readback.
-    pub async fn request(&self, command: Command) -> Result<Reply, Error> {
-        let _caller = self.caller.lock().await;
-        let id = self.next_id.lock(|next| {
-            let id = next.get();
-            next.set(id.wrapping_add(1));
-            id
-        });
-        self.requests.send(MailboxRequest { id, command }).await;
-        loop {
-            let response = self.response.wait().await.pop().expect("mailbox reply is present");
-            if response.id == id {
-                return response.result;
+    // Not an `async fn`, and no `send` future: either would hold a second copy of `command`.
+    #[allow(clippy::manual_async_fn)]
+    pub fn request(&self, mut command: Command) -> impl Future<Output = Result<Reply, Error>> {
+        async move {
+            let _caller = self.caller.lock().await;
+            let id = self.next_id.lock(|next| {
+                let id = next.get();
+                next.set(id.wrapping_add(1));
+                id
+            });
+            loop {
+                poll_fn(|cx| self.requests.poll_ready_to_send(cx)).await;
+                match self.requests.try_send(MailboxRequest { id, command }) {
+                    Ok(()) => break,
+                    Err(TrySendError::Full(rejected)) => command = rejected.command,
+                }
+            }
+            loop {
+                let response = self.response.wait().await.pop().expect("mailbox reply is present");
+                if response.id == id {
+                    return response.result;
+                }
             }
         }
     }
@@ -102,6 +114,7 @@ impl<Command, Reply, Error, const CAPACITY: usize> LightingMailbox<Command, Repl
             .signal(heapless::Vec::from_array([MailboxResponse { id, result }]));
     }
 
+    #[cfg(test)]
     async fn receive(&self) -> MailboxRequest<Command> {
         self.requests.receive().await
     }
@@ -252,7 +265,10 @@ where
     }
 
     #[inline(never)]
-    fn handle_mailbox_command(&mut self, request: MailboxRequest<E::Command>) {
+    fn dispatch_mailbox_command(&mut self) {
+        let Ok(request) = self.mailbox.requests.try_receive() else {
+            return;
+        };
         let response = self.service.handle_command(Instant::now().as_millis(), request.command);
         self.publish_pending_lighting_change();
         self.mailbox.reply(request.id, response);
@@ -298,62 +314,35 @@ where
 
         loop {
             let deadline = self.drive_until_wait().await;
-            match deadline {
-                Some(deadline) => {
-                    match select4(
-                        Timer::at(Instant::from_millis(deadline)),
-                        subscriber.next_event(),
-                        self.mailbox.receive(),
-                        select3(
-                            self.mailbox.retry_output.wait(),
-                            super::next_light_action(),
-                            self.mailbox.snapshot_changed.wait(),
-                        ),
-                    )
-                    .await
-                    {
-                        Either4::First(_) => {}
-                        Either4::Second(event) => self.process(event).await,
-                        Either4::Third(request) => self.handle_mailbox_command(request),
-                        Either4::Fourth(Either3::First(())) => {
-                            let _ = self.service.retry_output_now();
-                        }
-                        Either4::Fourth(Either3::Second(action)) => {
-                            let _ = self.service.on_input(E::Input::from(action));
-                            super::light_action_applied();
-                            self.publish_pending_lighting_change();
-                        }
-                        Either4::Fourth(Either3::Third(())) => {
-                            self.service.request_render();
-                        }
-                    }
+            let timer = match deadline {
+                Some(deadline) => Either::Left(Timer::at(Instant::from_millis(deadline))),
+                None => Either::Right(core::future::pending::<()>()),
+            };
+            match select4(
+                timer,
+                subscriber.next_event(),
+                self.mailbox.requests.ready_to_receive(),
+                select3(
+                    self.mailbox.retry_output.wait(),
+                    super::next_light_action(),
+                    self.mailbox.snapshot_changed.wait(),
+                ),
+            )
+            .await
+            {
+                Either4::First(()) => {}
+                Either4::Second(event) => self.process(event).await,
+                Either4::Third(()) => self.dispatch_mailbox_command(),
+                Either4::Fourth(Either3::First(())) => {
+                    let _ = self.service.retry_output_now();
                 }
-                None => {
-                    match select3(
-                        subscriber.next_event(),
-                        self.mailbox.receive(),
-                        select3(
-                            self.mailbox.retry_output.wait(),
-                            super::next_light_action(),
-                            self.mailbox.snapshot_changed.wait(),
-                        ),
-                    )
-                    .await
-                    {
-                        Either3::First(event) => self.process(event).await,
-                        Either3::Second(request) => self.handle_mailbox_command(request),
-                        Either3::Third(Either3::First(())) => {
-                            let _ = self.service.retry_output_now();
-                        }
-                        Either3::Third(Either3::Second(action)) => {
-                            let _ = self.service.on_input(E::Input::from(action));
-                            super::light_action_applied();
-                            self.publish_pending_lighting_change();
-                        }
-                        Either3::Third(Either3::Third(())) => {
-                            self.service.request_render();
-                        }
-                    }
+                Either4::Fourth(Either3::Second(action)) => {
+                    let _ = self.service.on_input(E::Input::from(action));
+                    super::light_action_applied();
+                    self.publish_pending_lighting_change();
+                }
+                Either4::Fourth(Either3::Third(())) => {
+                    self.service.request_render();
                 }
             }
         }
@@ -443,5 +432,16 @@ mod tests {
             mailbox.reply(current.id, Ok(22));
         }));
         assert_eq!(reply, Ok(22));
+    }
+
+    #[test]
+    fn mailbox_request_future_holds_only_one_command_copy() {
+        let mailbox = LightingMailbox::<[u8; 512], u8, (), 1>::new();
+        let fut = mailbox.request([0u8; 512]);
+        assert!(
+            core::mem::size_of_val(&fut) < 1024,
+            "request future unexpectedly holds multiple copies of Command: {} B",
+            core::mem::size_of_val(&fut)
+        );
     }
 }
