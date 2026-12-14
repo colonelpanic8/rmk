@@ -1328,7 +1328,7 @@ impl<'a> Keyboard<'a> {
             Action::Unicode(idx) => {
                 // Typed on press, like a macro.
                 if event.pressed {
-                    self.emit_unicode(idx).await;
+                    self.emit_unicode(idx.get()).await;
                 }
             }
             Action::TriggerMacro(idx) => {

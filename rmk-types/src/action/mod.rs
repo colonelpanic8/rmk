@@ -32,6 +32,58 @@ use crate::modifier::ModifierCombination;
 #[cfg(feature = "steno")]
 use crate::steno::StenoKey;
 
+/// Packed 16-bit index into the configured Unicode codepoint table.
+///
+/// Stored as `[u8; 2]` (alignment 1) rather than `u16` (alignment 2) so
+/// [`Action`] stays 3 bytes and [`KeyAction`] stays 8 bytes.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UnicodeIndex([u8; 2]);
+
+impl UnicodeIndex {
+    pub const fn new(index: u16) -> Self {
+        Self(index.to_le_bytes())
+    }
+
+    pub const fn get(self) -> u16 {
+        u16::from_le_bytes(self.0)
+    }
+}
+
+impl From<u16> for UnicodeIndex {
+    fn from(index: u16) -> Self {
+        Self::new(index)
+    }
+}
+
+impl From<UnicodeIndex> for u16 {
+    fn from(index: UnicodeIndex) -> Self {
+        index.get()
+    }
+}
+
+#[cfg(feature = "defmt")]
+impl defmt::Format for UnicodeIndex {
+    fn format(&self, fmt: defmt::Formatter) {
+        defmt::write!(fmt, "{}", self.get());
+    }
+}
+
+impl MaxSize for UnicodeIndex {
+    const POSTCARD_MAX_SIZE: usize = u16::POSTCARD_MAX_SIZE;
+}
+
+impl Serialize for UnicodeIndex {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.get().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for UnicodeIndex {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        u16::deserialize(deserializer).map(Self::new)
+    }
+}
+
 /// A single basic action that a keyboard can execute.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, MaxSize)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -84,10 +136,46 @@ pub enum Action {
     PersistentDefaultLayer(u8),
     /// Type the codepoint at this index of the configured codepoint table,
     /// using the input method named by the active [`crate::unicode::UnicodeMode`].
-    Unicode(u16),
+    Unicode(#[cfg_attr(feature = "wasm", tsify(type = "number"))] UnicodeIndex),
     /// A Plover HID stenography key. Each press/release updates the live chord
     /// bitmap, which is sent to the host on every change; Plover accumulates
     /// the bitmap and decides when a stroke is complete.
     #[cfg(feature = "steno")]
     Steno(StenoKey),
+}
+
+const _: () = assert!(core::mem::size_of::<Action>() == 3);
+const _: () = assert!(core::mem::size_of::<KeyAction>() == 7);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_and_key_action_sizes() {
+        assert_eq!(core::mem::size_of::<Action>(), 3);
+        assert_eq!(core::mem::align_of::<Action>(), 1);
+        assert_eq!(core::mem::size_of::<KeyAction>(), 7);
+        assert_eq!(core::mem::align_of::<KeyAction>(), 1);
+    }
+
+    #[test]
+    fn unicode_index_roundtrips_with_u16_wire_format() {
+        for value in [0u16, 1, 127, 128, 0x1234, u16::MAX] {
+            let mut idx_buf = [0u8; 8];
+            let mut u16_buf = [0u8; 8];
+            let idx_bytes = postcard::to_slice(&UnicodeIndex::new(value), &mut idx_buf).unwrap();
+            let u16_bytes = postcard::to_slice(&value, &mut u16_buf).unwrap();
+            assert_eq!(idx_bytes, u16_bytes);
+
+            let decoded: UnicodeIndex = postcard::from_bytes(idx_bytes).unwrap();
+            assert_eq!(decoded.get(), value);
+
+            let mut action_buf = [0u8; 8];
+            let action = Action::Unicode(UnicodeIndex::new(value));
+            let action_bytes = postcard::to_slice(&action, &mut action_buf).unwrap();
+            let decoded_action: Action = postcard::from_bytes(action_bytes).unwrap();
+            assert_eq!(decoded_action, action);
+        }
+    }
 }

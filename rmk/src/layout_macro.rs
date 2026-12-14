@@ -598,7 +598,9 @@ macro_rules! macros {
 #[macro_export]
 macro_rules! unicode {
     ($index: literal) => {
-        $crate::types::action::KeyAction::Single($crate::types::action::Action::Unicode($index))
+        $crate::types::action::KeyAction::Single($crate::types::action::Action::Unicode(
+            $crate::types::action::UnicodeIndex::new($index),
+        ))
     };
 }
 

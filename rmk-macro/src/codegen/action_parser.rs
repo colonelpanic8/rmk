@@ -340,7 +340,7 @@ pub(crate) fn parse_action(key: &str) -> TokenStream2 {
                 "\n\u{274c} keyboard.toml: UNICODE(n) takes an index into [behavior.unicode].codepoints, got `{key}`"
             )
         });
-        return quote! { ::rmk::types::action::Action::Unicode(#index) };
+        return quote! { ::rmk::types::action::Action::Unicode(::rmk::types::action::UnicodeIndex::new(#index)) };
     } else if lower.starts_with("shifted(") {
         let internal = strip_call(key);
         if internal.is_empty() {
