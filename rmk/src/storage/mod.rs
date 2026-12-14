@@ -1130,7 +1130,7 @@ mod tests {
             let mut behavior = RuntimeBehaviorConfig::default();
             let positional = crate::config::PositionalConfig::<1, 1>::default();
             let _keymap = KeyMap::new_from_storage(&mut data, Some(&mut storage), &mut behavior, &positional).await;
-            assert_eq!(crate::input_device::pointing_config::get().await, config);
+            assert_eq!(crate::input_device::pointing_config::get(), config);
         });
     }
 }

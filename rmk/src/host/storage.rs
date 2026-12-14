@@ -82,7 +82,7 @@ impl<F: AsyncNorFlash> Storage<F> {
                 // Absent means no pointing policy at all, so only a stored one seeds the pads.
                 #[cfg(feature = "rynk")]
                 (StorageKey::PointingConfig, StorageValue::PointingConfig(config)) => {
-                    crate::input_device::pointing_config::init(Some(config)).await;
+                    crate::input_device::pointing_config::init(Some(&config));
                 }
                 _ => continue,
             }

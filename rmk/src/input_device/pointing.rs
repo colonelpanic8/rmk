@@ -405,7 +405,7 @@ fn calculate_scroll_delta(
     config: &ScrollConfig,
     acceleration: Option<(PointerAcceleration, u64)>,
     accumulator: &mut MotionAccumulator,
-    rest: &mut (i64, i64),
+    rest: &mut (i8, i8),
 ) -> (i16, i16) {
     let (mut x, mut y) = motion;
     if let Some((accel, dt_ms)) = acceleration {
@@ -420,8 +420,8 @@ fn calculate_scroll_delta(
 }
 
 /// `(dx, dy)`, moved over `dt_ms`, under `accel`. `rest` carries the fractions of a
-/// count between calls.
-fn accelerate(dx: i16, dy: i16, dt_ms: u64, accel: PointerAcceleration, rest: &mut (i64, i64)) -> (i16, i16) {
+/// count between calls (always in `-99..=99`).
+fn accelerate(dx: i16, dy: i16, dt_ms: u64, accel: PointerAcceleration, rest: &mut (i8, i8)) -> (i16, i16) {
     let (dx, dy) = (i64::from(dx), i64::from(dy));
     let speed = (dx * dx + dy * dy).unsigned_abs().isqrt() * 1000 / dt_ms.max(1);
     let from = u64::from(accel.from_counts_per_s);
@@ -430,10 +430,10 @@ fn accelerate(dx: i16, dy: i16, dt_ms: u64, accel: PointerAcceleration, rest: &m
     } else {
         (speed * 100 / from).min(u64::from(accel.max_percent.max(100))) as i64
     };
-    let scale = |d: i64, rest: &mut i64| {
-        let total = d * gain + *rest;
+    let scale = |d: i64, rest: &mut i8| {
+        let total = d * gain + i64::from(*rest);
         let out = total / 100;
-        *rest = total - out * 100;
+        *rest = (total - out * 100) as i8;
         out.clamp(i16::MIN.into(), i16::MAX.into()) as i16
     };
     (scale(dx, &mut rest.0), scale(dy, &mut rest.1))
@@ -504,13 +504,13 @@ pub struct PointingProcessor<'a> {
     /// Accumulator and acceleration fractions for the device's own H/V scrolling, apart
     /// from scroll mode's
     device_scroll_accumulator: MotionAccumulator,
-    device_scroll_acceleration_rest: (i64, i64),
+    device_scroll_acceleration_rest: (i8, i8),
     /// current active mode
     current_mode: PointingMode,
     /// Fractions of a count that acceleration carries to the next event, for the
     /// cursor and for scrolling
-    acceleration_rest: (i64, i64),
-    scroll_acceleration_rest: (i64, i64),
+    acceleration_rest: (i8, i8),
+    scroll_acceleration_rest: (i8, i8),
     /// When the previous event arrived, to measure the speed for acceleration
     last_event_at: Instant,
     last_device: Option<u8>,
@@ -829,8 +829,7 @@ impl<'a> PointingProcessor<'a> {
 
     #[cfg(feature = "rynk")]
     async fn refresh_configured_mode(&mut self, device_id: u8) {
-        let config = super::pointing_config::get().await;
-        if let Some(mode) = config.mode_for(device_id, self.runtime_layer) {
+        if let Some(mode) = super::pointing_config::mode_for(device_id, self.runtime_layer) {
             self.apply_mode(mode).await;
         }
     }
@@ -2566,7 +2565,7 @@ mod runtime_mode_tests {
                 layer: 1,
                 mode: layer_mode,
             };
-            super::super::pointing_config::init(Some(config)).await;
+            super::super::pointing_config::init(Some(&config));
             let mut processor = PointingProcessor::new(&keymap, PointingProcessorConfig::default());
             processor
                 .on_pointing_event(PointingEvent {

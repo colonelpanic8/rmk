@@ -12,7 +12,7 @@ use crate::input_device::pointing_config;
 
 impl Handle<GetPointingConfig> for RynkService<'_> {
     async fn handle(&self, _: ()) -> Result<PointingConfig, RynkError> {
-        Ok(pointing_config::get().await)
+        Ok(pointing_config::get())
     }
 }
 

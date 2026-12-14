@@ -6,6 +6,9 @@
 //! goes through here, so there is one answer to "why is this pad
 //! scrolling?" rather than one per call site.
 
+use core::cell::RefCell;
+
+use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use rmk_macro::{event, processor};
@@ -24,19 +27,17 @@ use crate::storage::{StorageItem, store};
 pub struct PointingConfigChangeEvent;
 
 /// The live configuration.
-struct State {
-    config: PointingConfig,
-}
-
-static STATE: Mutex<CriticalSectionRawMutex, State> = Mutex::new(State {
-    config: PointingConfig {
+static STATE: BlockingMutex<CriticalSectionRawMutex, RefCell<PointingConfig>> =
+    BlockingMutex::new(RefCell::new(PointingConfig {
         revision: 0,
         device_count: 0,
         devices: [EMPTY_DEVICE; rmk_types::protocol::rynk::POINTING_DEVICE_CAPACITY],
         override_count: 0,
         overrides: [EMPTY_OVERRIDE; rmk_types::protocol::rynk::POINTING_LAYER_OVERRIDE_CAPACITY],
-    },
-});
+    }));
+
+/// Serializes `replace` across flash persistence so concurrent writes cannot race on revision.
+static REPLACE_LOCK: Mutex<crate::RawMutex, ()> = Mutex::new(());
 
 // `Default` is not const, and a static needs one.
 const EMPTY_DEVICE: rmk_types::protocol::rynk::PointingDeviceConfig = rmk_types::protocol::rynk::PointingDeviceConfig {
@@ -62,16 +63,21 @@ const EMPTY_OVERRIDE: rmk_types::protocol::rynk::PointingLayerOverride =
 ///
 /// `stored` is `None` on a board that was never configured, which leaves
 /// every pad alone rather than inventing a policy for it.
-pub async fn init(stored: Option<PointingConfig>) {
+pub fn init(stored: Option<&PointingConfig>) {
     if let Some(config) = stored {
-        STATE.lock().await.config = config;
+        STATE.lock(|cell| *cell.borrow_mut() = *config);
     }
     publish_event(PointingConfigChangeEvent);
 }
 
 /// The configuration as the host would read it.
-pub async fn get() -> PointingConfig {
-    STATE.lock().await.config
+pub fn get() -> PointingConfig {
+    STATE.lock(|cell| *cell.borrow())
+}
+
+/// The configured mode for `device_id` on `layer`, without copying the full table.
+pub fn mode_for(device_id: u8, layer: u8) -> Option<PointingMode> {
+    STATE.lock(|cell| cell.borrow().mode_for(device_id, layer))
 }
 
 /// Replace the configuration, persist it, and re-point the pads.
@@ -83,8 +89,8 @@ pub async fn get() -> PointingConfig {
 pub async fn replace(mut next: PointingConfig, layers: usize) -> Result<PointingConfig, RynkError> {
     validate(&next, layers)?;
     {
-        let mut state = STATE.lock().await;
-        if next.revision != state.config.revision {
+        let _guard = REPLACE_LOCK.lock().await;
+        if next.revision != STATE.lock(|cell| cell.borrow().revision) {
             return Err(RynkError::Invalid);
         }
         next.revision = next.revision.wrapping_add(1);
@@ -93,10 +99,10 @@ pub async fn replace(mut next: PointingConfig, layers: usize) -> Result<Pointing
         store(StorageItem::PointingConfig(next))
             .await
             .or(Err(RynkError::StorageFault))?;
-        state.config = next;
+        STATE.lock(|cell| *cell.borrow_mut() = next);
     }
     publish_event(PointingConfigChangeEvent);
-    Ok(get().await)
+    Ok(next)
 }
 
 /// Refuse a configuration the device could not honour as written: counts
@@ -149,15 +155,17 @@ pub struct PointingLayerModes;
 
 impl PointingLayerModes {
     async fn on_layer_change_event(&mut self, LayerChangeEvent(layer): LayerChangeEvent) {
-        let config = get().await;
-        for device in config.devices() {
-            if let Some(mode) = config.mode_for(device.device_id, layer) {
-                publish_event(PointingProcessorEvent {
-                    device_id: device.device_id,
-                    mode,
-                });
+        STATE.lock(|cell| {
+            let config = cell.borrow();
+            for device in config.devices() {
+                if let Some(mode) = config.mode_for(device.device_id, layer) {
+                    publish_event(PointingProcessorEvent {
+                        device_id: device.device_id,
+                        mode,
+                    });
+                }
             }
-        }
+        });
     }
 }
 
@@ -238,12 +246,12 @@ mod tests {
     #[test]
     fn rejected_writes_keep_the_revision() {
         crate::test_support::test_block_on(async {
-            let before = get().await;
+            let before = get();
             let mut config = configured(2, 0);
             config.revision = before.revision;
             config.devices[1].device_id = 0;
             assert_eq!(replace(config, 2).await, Err(RynkError::Invalid));
-            assert_eq!(get().await.revision, before.revision);
+            assert_eq!(get().revision, before.revision);
         });
     }
 
@@ -309,11 +317,10 @@ mod tests {
 
         let flash = Flash::new();
         let stored = with_storage_task(flash.clone(), async {
-            init(Some(PointingConfig {
+            init(Some(&PointingConfig {
                 revision: largest.revision,
                 ..Default::default()
-            }))
-            .await;
+            }));
             replace(largest, 4).await.unwrap()
         });
         assert_eq!(
@@ -322,13 +329,13 @@ mod tests {
         );
 
         crate::test_support::test_block_on(async {
-            init(Some(PointingConfig::default())).await;
+            init(Some(&PointingConfig::default()));
             let mut storage = Box::pin(Storage::new(async_flash_wrapper(flash), &Default::default())).await;
             let mut data = KeymapData::new([[[KeyAction::No]]]);
             let mut behavior = crate::config::BehaviorConfig::default();
             let positional = crate::config::PositionalConfig::<1, 1>::default();
             let _keymap = KeyMap::new_from_storage(&mut data, Some(&mut storage), &mut behavior, &positional).await;
-            assert_eq!(get().await, stored);
+            assert_eq!(get(), stored);
         });
     }
 
@@ -342,7 +349,7 @@ mod tests {
 
         let flash = Flash::new();
         with_storage_task(flash.clone(), async {
-            let before = get().await;
+            let before = get();
             let next = PointingConfig {
                 device_count: 1,
                 ..before
@@ -351,7 +358,7 @@ mod tests {
 
             flash.fail_writes(true);
             assert_eq!(replace(next, 1).await, Err(RynkError::StorageFault));
-            assert_eq!(get().await, before);
+            assert_eq!(get(), before);
             assert!(changes.try_next_message_pure().is_none());
 
             flash.fail_writes(false);
