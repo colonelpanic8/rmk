@@ -29,9 +29,10 @@ use rmk_types::protocol::rynk::{
     LightingExtensionNameKind, LightingExtensionNamesPage, LightingExtensionParam, LightingExtensionParamsPage,
     LightingExtensionState as WireExtensionState, LightingLayerPolicy, LightingMutableState,
     LightingOutputMode as WireLightingOutputMode, LightingOutputModeIndicator as WireLightingOutputModeIndicator,
-    LightingOutputModeState, LightingOverlayCell, LightingOverlayPage, LightingResult, LightingRgb8, LightingRule,
+    LightingOutputModeState, LightingOverlayCell, LightingOverlayPage, LightingOverlayTransaction,
+    LightingOverlayTransactionResult, LightingResult, LightingRgb8, LightingRule,
     LightingRulesPage, LightingRuntimeConditionalSceneTransaction, LightingSceneCell, LightingSceneTransaction,
-    LightingScenesPage, LightingState,
+    LightingScenesPage, LightingState, LightingUnitResult,
 };
 
 use crate::RawMutex;
@@ -64,6 +65,8 @@ const _: () = core::assert!(
 /// staging bound independent of the engine's const generic avoids making the
 /// host service and every transport generic.
 pub const RYNK_LIGHTING_TRANSACTION_CAPACITY: usize = 64;
+
+pub(super) const OVERLAY_TRANSACTION_TIMEOUT_MS: u64 = 5_000;
 
 const RYNK_LIGHTING_COMMAND_CAPACITY: usize = 4;
 
@@ -478,12 +481,32 @@ impl<'a> RynkLightingController<'a> {
         expect_state(self.mailbox.request(command).await)
     }
 
-    pub(super) async fn replace_overlay(
+    pub(super) fn begin_overlay(
         &self,
         expected_revision: u32,
-        cells: &Vec<LightingOverlayCell, RYNK_LIGHTING_TRANSACTION_CAPACITY>,
-    ) -> LightingResult<LightingState> {
-        expect_state(self.mailbox.request_replace(expected_revision, cells).await)
+        cell_count: u16,
+        now_ms: u64,
+    ) -> LightingOverlayTransactionResult {
+        self.mailbox
+            .begin_overlay(expected_revision, cell_count, self.overlay_capacity, now_ms)
+    }
+
+    pub(super) fn put_overlay_chunk(
+        &self,
+        transaction_id: u32,
+        offset: u16,
+        cells: &[LightingOverlayCell],
+        now_ms: u64,
+    ) -> LightingUnitResult {
+        self.mailbox.put_overlay_chunk(transaction_id, offset, cells, now_ms)
+    }
+
+    pub(super) async fn commit_overlay(&self, transaction_id: u32, now_ms: u64) -> LightingResult<LightingState> {
+        self.mailbox.commit_overlay(transaction_id, now_ms).await
+    }
+
+    pub(super) fn abort_overlay(&self, transaction_id: u32, now_ms: u64) -> LightingUnitResult {
+        self.mailbox.abort_overlay(transaction_id, now_ms)
     }
 }
 
@@ -543,14 +566,67 @@ pub struct RynkLightingMailbox {
     response: Signal<RawMutex, Vec<MailboxResponse, 1>>,
     caller: Mutex<RawMutex, ()>,
     next_id: BlockingMutex<RawMutex, Cell<u32>>,
-    replacement: BlockingMutex<RawMutex, RefCell<Option<StagedReplacement>>>,
+    overlay: BlockingMutex<RawMutex, RefCell<LightingTransactionState>>,
     replacement_ready: Signal<RawMutex, ()>,
     replacement_available: Signal<RawMutex, ()>,
 }
 
-struct StagedReplacement {
+pub(in crate::host::rynk) struct ActiveOverlayTransaction {
+    pub(in crate::host::rynk) id: u32,
+    pub(in crate::host::rynk) expected_revision: u32,
+    pub(in crate::host::rynk) expected_count: u16,
+    pub(in crate::host::rynk) last_activity_ms: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CachedCommit {
     id: u32,
+    state: LightingState,
+}
+
+/// Overlay replacement transaction state and its single staging buffer, shared
+/// directly with the mailbox adapter so sessions carry no overlay storage and
+/// commits never copy the cell buffer across `.await`.
+pub(in crate::host::rynk) struct LightingTransactionState {
+    next_id: u32,
+    pub(in crate::host::rynk) active: Option<ActiveOverlayTransaction>,
+    in_flight_request: Option<u32>,
     cells: Vec<LightingOverlayCell, RYNK_LIGHTING_TRANSACTION_CAPACITY>,
+    cached_commit: Option<CachedCommit>,
+    expired_id: Option<u32>,
+}
+
+impl LightingTransactionState {
+    pub(in crate::host::rynk) const fn new() -> Self {
+        Self {
+            next_id: 1,
+            active: None,
+            in_flight_request: None,
+            cells: Vec::new(),
+            cached_commit: None,
+            expired_id: None,
+        }
+    }
+
+    pub(in crate::host::rynk) fn expire(&mut self, now_ms: u64) {
+        if self.active.as_ref().is_some_and(|transaction| {
+            now_ms.saturating_sub(transaction.last_activity_ms) >= OVERLAY_TRANSACTION_TIMEOUT_MS
+        }) {
+            self.expired_id = self.active.as_ref().map(|transaction| transaction.id);
+            self.active = None;
+            if self.in_flight_request.is_none() {
+                self.cells.clear();
+            }
+        }
+    }
+
+    pub(in crate::host::rynk) fn transaction_error(&self, id: u32) -> LightingError {
+        if self.expired_id == Some(id) {
+            LightingError::TransactionExpired
+        } else {
+            LightingError::InvalidTransaction
+        }
+    }
 }
 
 pub(in crate::host::rynk) struct MailboxRequest {
@@ -570,7 +646,7 @@ impl RynkLightingMailbox {
             response: Signal::new(),
             caller: Mutex::new(()),
             next_id: BlockingMutex::new(Cell::new(0)),
-            replacement: BlockingMutex::new(RefCell::new(None)),
+            overlay: BlockingMutex::new(RefCell::new(LightingTransactionState::new())),
             replacement_ready: Signal::new(),
             replacement_available: Signal::new(),
         }
@@ -582,32 +658,240 @@ impl RynkLightingMailbox {
         self.send_and_wait(id, command).await
     }
 
-    async fn request_replace(
+    fn begin_overlay(
         &self,
         expected_revision: u32,
-        cells: &Vec<LightingOverlayCell, RYNK_LIGHTING_TRANSACTION_CAPACITY>,
-    ) -> LightingResult<RynkLightingReadback> {
+        cell_count: u16,
+        capacity: u16,
+        now_ms: u64,
+    ) -> LightingOverlayTransactionResult {
+        let capacity = capacity.min(RYNK_LIGHTING_TRANSACTION_CAPACITY as u16);
+        if cell_count > capacity {
+            return Err(LightingError::OverlayFull { capacity });
+        }
+        self.overlay.lock(|overlay| {
+            let mut overlay = overlay.borrow_mut();
+            if overlay.in_flight_request.is_some() {
+                return Err(LightingError::TransactionBusy);
+            }
+            overlay.expire(now_ms);
+            if overlay.active.is_some() {
+                return Err(LightingError::TransactionBusy);
+            }
+            let id = overlay.next_id;
+            overlay.next_id = overlay.next_id.wrapping_add(1).max(1);
+            overlay.expired_id = None;
+            overlay.cells.clear();
+            overlay.active = Some(ActiveOverlayTransaction {
+                id,
+                expected_revision,
+                expected_count: cell_count,
+                last_activity_ms: now_ms,
+            });
+            Ok(LightingOverlayTransaction { id, cell_count })
+        })
+    }
+
+    fn put_overlay_chunk(
+        &self,
+        transaction_id: u32,
+        offset: u16,
+        cells: &[LightingOverlayCell],
+        now_ms: u64,
+    ) -> LightingUnitResult {
+        for cell in cells {
+            cell.validate()?;
+        }
+        self.overlay.lock(|overlay| {
+            let mut overlay = overlay.borrow_mut();
+            if overlay.in_flight_request.is_some() {
+                return Err(LightingError::TransactionBusy);
+            }
+            overlay.expire(now_ms);
+            let error = overlay.transaction_error(transaction_id);
+            let Some(expected_count) = overlay
+                .active
+                .as_ref()
+                .filter(|transaction| transaction.id == transaction_id)
+                .map(|transaction| transaction.expected_count)
+            else {
+                return Err(error);
+            };
+            if offset as usize != overlay.cells.len() || overlay.cells.len() + cells.len() > expected_count as usize {
+                return Err(LightingError::InvalidRequest);
+            }
+            overlay
+                .cells
+                .extend_from_slice(cells)
+                .map_err(|_| LightingError::OverlayFull {
+                    capacity: RYNK_LIGHTING_TRANSACTION_CAPACITY as u16,
+                })?;
+            if let Some(transaction) = overlay.active.as_mut() {
+                transaction.last_activity_ms = now_ms;
+            }
+            Ok(())
+        })
+    }
+
+    async fn commit_overlay(&self, transaction_id: u32, now_ms: u64) -> LightingResult<LightingState> {
+        if let Some(early) = self.overlay.lock(|overlay| {
+            let mut overlay = overlay.borrow_mut();
+            if overlay.in_flight_request.is_none() {
+                overlay.expire(now_ms);
+            }
+            if let Some(cached) = overlay.cached_commit.filter(|cached| cached.id == transaction_id) {
+                return Some(Ok(cached.state));
+            }
+            let error = overlay.transaction_error(transaction_id);
+            let Some(transaction) = overlay
+                .active
+                .as_ref()
+                .filter(|transaction| transaction.id == transaction_id)
+            else {
+                return Some(Err(error));
+            };
+            if overlay.cells.len() != transaction.expected_count as usize {
+                return Some(Err(LightingError::TransactionIncomplete {
+                    expected: transaction.expected_count,
+                    received: overlay.cells.len() as u16,
+                }));
+            }
+            None
+        }) {
+            return early;
+        }
+
         let _caller = self.caller.lock().await;
-        while self.replacement.lock(|replacement| replacement.borrow().is_some()) {
+        while self
+            .overlay
+            .lock(|overlay| overlay.borrow().in_flight_request.is_some())
+        {
             self.replacement_available.wait().await;
         }
 
         let id = self.allocate_id();
-        // Enqueue first. After this await, staging and its ready signal are
-        // synchronous, so cancellation cannot leave an orphaned stage without
-        // a matching command. The adapter may receive the token first and wait.
+        loop {
+            core::future::poll_fn(|cx| self.requests.poll_ready_to_send(cx)).await;
+            let ready = self.overlay.lock(|overlay| {
+                let mut overlay = overlay.borrow_mut();
+                overlay.expire(now_ms);
+                if let Some(cached) = overlay.cached_commit.filter(|cached| cached.id == transaction_id) {
+                    return Err(Ok(cached.state));
+                }
+                let error = overlay.transaction_error(transaction_id);
+                let Some(transaction) = overlay
+                    .active
+                    .as_ref()
+                    .filter(|transaction| transaction.id == transaction_id)
+                else {
+                    return Err(Err(error));
+                };
+                if overlay.cells.len() != transaction.expected_count as usize {
+                    return Err(Err(LightingError::TransactionIncomplete {
+                        expected: transaction.expected_count,
+                        received: overlay.cells.len() as u16,
+                    }));
+                }
+                let expected_revision = transaction.expected_revision;
+                // Enqueue and publish `in_flight_request` together so cancellation
+                // can never leave an orphaned stage without a matching command.
+                match self.requests.try_send(MailboxRequest {
+                    id,
+                    command: RynkLightingCommand::ReplaceOverlay { expected_revision },
+                }) {
+                    Ok(()) => {
+                        debug_assert!(
+                            overlay.in_flight_request.is_none(),
+                            "replacement slot was checked before enqueue"
+                        );
+                        overlay.in_flight_request = Some(id);
+                        Ok(true)
+                    }
+                    Err(_) => Ok(false),
+                }
+            });
+            match ready {
+                Ok(true) => break,
+                Ok(false) => continue,
+                Err(early) => return early,
+            }
+        }
+        self.replacement_ready.signal(());
+        let result = expect_state(self.wait_for_reply(id).await);
+        if let Ok(state_value) = result {
+            self.overlay.lock(|overlay| {
+                let mut overlay = overlay.borrow_mut();
+                if overlay
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.id == transaction_id)
+                {
+                    overlay.active = None;
+                    if overlay.in_flight_request.is_none() {
+                        overlay.cells.clear();
+                    }
+                    overlay.cached_commit = Some(CachedCommit {
+                        id: transaction_id,
+                        state: state_value,
+                    });
+                    overlay.expired_id = None;
+                }
+            });
+        }
+        result
+    }
+
+    fn abort_overlay(&self, transaction_id: u32, now_ms: u64) -> LightingUnitResult {
+        self.overlay.lock(|overlay| {
+            let mut overlay = overlay.borrow_mut();
+            if overlay.in_flight_request.is_none() {
+                overlay.expire(now_ms);
+            }
+            if overlay
+                .active
+                .as_ref()
+                .is_some_and(|active| active.id == transaction_id)
+            {
+                overlay.active = None;
+                if overlay.in_flight_request.is_none() {
+                    overlay.cells.clear();
+                }
+                return Ok(());
+            }
+            Err(overlay.transaction_error(transaction_id))
+        })
+    }
+
+    #[cfg(test)]
+    async fn request_replace(
+        &self,
+        expected_revision: u32,
+        cells: &[LightingOverlayCell],
+    ) -> LightingResult<RynkLightingReadback> {
+        let _caller = self.caller.lock().await;
+        while self
+            .overlay
+            .lock(|overlay| overlay.borrow().in_flight_request.is_some())
+        {
+            self.replacement_available.wait().await;
+        }
+
+        let id = self.allocate_id();
         self.requests
             .send(MailboxRequest {
                 id,
                 command: RynkLightingCommand::ReplaceOverlay { expected_revision },
             })
             .await;
-        self.replacement.lock(|replacement| {
-            let previous = replacement.borrow_mut().replace(StagedReplacement {
-                id,
-                cells: cells.clone(),
-            });
-            debug_assert!(previous.is_none(), "replacement slot was checked before enqueue");
+        self.overlay.lock(|overlay| {
+            let mut overlay = overlay.borrow_mut();
+            debug_assert!(
+                overlay.in_flight_request.is_none(),
+                "replacement slot was checked before enqueue"
+            );
+            overlay.cells.clear();
+            overlay.cells.extend_from_slice(cells).expect("replacement fits capacity");
+            overlay.in_flight_request = Some(id);
         });
         self.replacement_ready.signal(());
         self.wait_for_reply(id).await
@@ -643,22 +927,29 @@ impl RynkLightingMailbox {
         self.response.signal(Vec::from_array([MailboxResponse { id, result }]));
     }
 
-    pub(in crate::host::rynk) async fn take_replacement(
+    pub(in crate::host::rynk) async fn with_replacement<R>(
         &self,
         id: u32,
-    ) -> Vec<LightingOverlayCell, RYNK_LIGHTING_TRANSACTION_CAPACITY> {
+        f: impl FnOnce(&[LightingOverlayCell]) -> R,
+    ) -> R {
+        let mut f = Some(f);
         loop {
-            let staged = self.replacement.lock(|replacement| {
-                let mut replacement = replacement.borrow_mut();
-                if replacement.as_ref().is_some_and(|staged| staged.id == id) {
-                    replacement.take()
+            let result = self.overlay.lock(|overlay| {
+                let mut overlay = overlay.borrow_mut();
+                if overlay.in_flight_request == Some(id) {
+                    let out = f.take().expect("callback runs once")(overlay.cells.as_slice());
+                    overlay.in_flight_request = None;
+                    if overlay.active.is_none() {
+                        overlay.cells.clear();
+                    }
+                    Some(out)
                 } else {
                     None
                 }
             });
-            if let Some(staged) = staged {
+            if let Some(out) = result {
                 self.replacement_available.signal(());
-                return staged.cells;
+                return out;
             }
             self.replacement_ready.wait().await;
         }
@@ -1780,17 +2071,22 @@ impl<
                 StandardCommand::ClearOverlayIfRevision { expected_revision }
             }
             RynkLightingCommand::ReplaceOverlay { expected_revision } => {
-                let cells = self.protocol.take_replacement(request_id).await;
-                let mut batch = OverlayBatch::new();
-                for cell in cells {
-                    let cell = self.overlay_cell(cell)?;
-                    if batch.as_slice().iter().any(|existing| existing.slot == cell.slot) {
-                        return Err(LightingError::InvalidRequest);
-                    }
-                    batch
-                        .push(cell)
-                        .map_err(|error| map_overlay_error(error, OVERLAY_CAPACITY))?;
-                }
+                let batch = self
+                    .protocol
+                    .with_replacement(request_id, |cells| {
+                        let mut batch = OverlayBatch::new();
+                        for &cell in cells {
+                            let cell = self.overlay_cell(cell)?;
+                            if batch.as_slice().iter().any(|existing| existing.slot == cell.slot) {
+                                return Err(LightingError::InvalidRequest);
+                            }
+                            batch
+                                .push(cell)
+                                .map_err(|error| map_overlay_error(error, OVERLAY_CAPACITY))?;
+                        }
+                        Ok(batch)
+                    })
+                    .await?;
                 StandardCommand::ReplaceOverlayIfRevision {
                     expected_revision,
                     batch,
@@ -2699,24 +2995,22 @@ mod tests {
     #[test]
     fn cancelled_replacement_cannot_be_overwritten_by_the_next_caller() {
         let mailbox = RynkLightingMailbox::new();
-        let mut first = Vec::new();
-        first.push(cell(10)).unwrap();
-
-        let cancelled = block_on(select(mailbox.request_replace(0, &first), async {
+        let cancelled = block_on(select(mailbox.request_replace(0, &[cell(10)]), async {
             yield_now().await;
         }));
         assert!(matches!(cancelled, Either::Second(())));
 
-        let mut second = Vec::new();
-        second.push(cell(20)).unwrap();
-        let (reply, ()) = block_on(join(mailbox.request_replace(1, &second), async {
+        let (reply, ()) = block_on(join(mailbox.request_replace(1, &[cell(20)]), async {
             let abandoned = mailbox.receive().await;
             assert!(matches!(
                 abandoned.command,
                 RynkLightingCommand::ReplaceOverlay { expected_revision: 0 }
             ));
-            let abandoned_cells = mailbox.take_replacement(abandoned.id).await;
-            assert_eq!(abandoned_cells.as_slice(), &[cell(10)]);
+            mailbox
+                .with_replacement(abandoned.id, |cells| {
+                    assert_eq!(cells, &[cell(10)]);
+                })
+                .await;
             mailbox.reply(abandoned.id, Ok(RynkLightingReadback::State(state(1))));
 
             let current = mailbox.receive().await;
@@ -2724,8 +3018,11 @@ mod tests {
                 current.command,
                 RynkLightingCommand::ReplaceOverlay { expected_revision: 1 }
             ));
-            let current_cells = mailbox.take_replacement(current.id).await;
-            assert_eq!(current_cells.as_slice(), &[cell(20)]);
+            mailbox
+                .with_replacement(current.id, |cells| {
+                    assert_eq!(cells, &[cell(20)]);
+                })
+                .await;
             mailbox.reply(current.id, Ok(RynkLightingReadback::State(state(2))));
         }));
         assert_eq!(reply, Ok(RynkLightingReadback::State(state(2))));
@@ -2877,11 +3174,10 @@ mod tests {
         let protocol = RynkLightingMailbox::new();
         let core = LightingMailbox::<StandardCommand<2>, StandardReply, StandardError, 1>::new();
         let mut adapter = StandardRynkLightingAdapter::new(&protocol, &core, topology());
-        let mut cells = Vec::new();
-        cells.push(cell(10)).unwrap();
-        cells.push(cell(10)).unwrap();
-
-        let (reply, ()) = block_on(join(protocol.request_replace(0, &cells), adapter.process_next()));
+        let (reply, ()) = block_on(join(
+            protocol.request_replace(0, &[cell(10), cell(10)]),
+            adapter.process_next(),
+        ));
         assert_eq!(reply, Err(LightingError::InvalidRequest));
     }
 

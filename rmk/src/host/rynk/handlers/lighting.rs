@@ -40,15 +40,15 @@ use rmk_types::protocol::rynk::{
     LightingExtensionResult, LightingFeatureFlags, LightingFramePage, LightingFramePageResult, LightingFrameRequest,
     LightingKeysPage, LightingKeysPageResult, LightingLed, LightingLedId, LightingLedsPage, LightingLedsPageResult,
     LightingMatrixPosition, LightingNodeId, LightingOutput, LightingOutputCapabilities, LightingOutputCoverage,
-    LightingOutputModeStateResult, LightingOutputsPage, LightingOutputsPageResult, LightingOverlayCell,
-    LightingOverlayPageRequest, LightingOverlayPageResult, LightingOverlayTransaction,
-    LightingOverlayTransactionResult, LightingPageRequest, LightingPeripheralReplicaState, LightingPhysicalKey,
-    LightingPhysicalKeysPage, LightingPhysicalKeysPageResult, LightingPoint3, LightingReplicaDigests,
-    LightingReplicaStatus, LightingReplicaStatusResult, LightingReplicationHealth, LightingReplicationMachine,
-    LightingResult, LightingRgb8, LightingRoute, LightingRoutesPage, LightingRoutesPageResult, LightingRuleStatus,
-    LightingRuleStatusResult, LightingRulesPageResult, LightingRuntimeConditionalScenePageRequest,
+    LightingOutputModeStateResult, LightingOutputsPage, LightingOutputsPageResult, LightingOverlayPageRequest,
+    LightingOverlayPageResult, LightingOverlayTransactionResult, LightingPageRequest, LightingPeripheralReplicaState,
+    LightingPhysicalKey, LightingPhysicalKeysPage, LightingPhysicalKeysPageResult, LightingPoint3,
+    LightingReplicaDigests, LightingReplicaStatus, LightingReplicaStatusResult, LightingReplicationHealth,
+    LightingReplicationMachine, LightingResult, LightingRgb8, LightingRoute, LightingRoutesPage,
+    LightingRoutesPageResult, LightingRuleStatus, LightingRuleStatusResult, LightingRulesPageResult,
+    LightingRuntimeConditionalScenePageRequest,
     LightingRuntimeConditionalSceneTransactionResult, LightingScenePageRequest, LightingSceneStatus,
-    LightingSceneStatusResult, LightingSceneTransactionResult, LightingScenesPageResult, LightingState,
+    LightingSceneStatusResult, LightingSceneTransactionResult, LightingScenesPageResult,
     LightingStateResult, LightingUnitResult, LightingZone, LightingZoneId, LightingZoneMembershipsPage,
     LightingZoneMembershipsPageResult, LightingZonesPage, LightingZonesPageResult, PutLightingOverlayChunkRequest,
     PutLightingRuleChunkRequest, PutLightingSceneChunkRequest, RynkError, RynkMessage,
@@ -67,14 +67,11 @@ use rmk_types::protocol::rynk::{
 };
 
 use super::super::lighting::{
-    RYNK_LIGHTING_TRANSACTION_CAPACITY, ReplicaDigests, ReplicationHealth, RynkLightingCommand, RynkLightingController,
-    RynkLightingReadback,
+    ReplicaDigests, ReplicationHealth, RynkLightingCommand, RynkLightingController, RynkLightingReadback,
 };
 use super::super::{RynkService, RynkSession};
 use super::Handle;
 use crate::lighting::OutputCoverage;
-
-const TRANSACTION_TIMEOUT_MS: u64 = 5_000;
 
 fn controller<'a>(service: &RynkService<'a>) -> LightingResult<RynkLightingController<'a>> {
     service.lighting.ok_or(LightingError::Unsupported)
@@ -1581,227 +1578,68 @@ fn routes_page(binding: RynkLightingController<'_>, req: LightingPageRequest) ->
     })
 }
 
-struct ActiveTransaction {
-    id: u32,
-    expected_revision: u32,
-    expected_count: u16,
-    cells: Vec<LightingOverlayCell, RYNK_LIGHTING_TRANSACTION_CAPACITY>,
-    last_activity_ms: u64,
-}
-
-#[derive(Clone, Copy)]
-struct CachedCommit {
-    id: u32,
-    state: LightingState,
-}
-
-pub(in crate::host::rynk) struct LightingTransactionState {
-    next_id: u32,
-    active: Option<ActiveTransaction>,
-    cached_commit: Option<CachedCommit>,
-    expired_id: Option<u32>,
-}
-
-impl LightingTransactionState {
-    pub(in crate::host::rynk) const fn new() -> Self {
-        Self {
-            next_id: 1,
-            active: None,
-            cached_commit: None,
-            expired_id: None,
-        }
-    }
-
-    fn expire(&mut self, now_ms: u64) {
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|transaction| now_ms.saturating_sub(transaction.last_activity_ms) >= TRANSACTION_TIMEOUT_MS)
-        {
-            self.expired_id = self.active.as_ref().map(|transaction| transaction.id);
-            self.active = None;
-        }
-    }
-
-    fn transaction_error(&self, id: u32) -> LightingError {
-        if self.expired_id == Some(id) {
-            LightingError::TransactionExpired
-        } else {
-            LightingError::InvalidTransaction
-        }
-    }
-}
-
 pub(in crate::host::rynk) async fn serve_begin(
     service: &RynkService<'_>,
-    session: &RynkSession,
+    _session: &RynkSession,
     msg: &mut RynkMessage<'_>,
 ) -> Result<(), RynkError> {
     let req = msg.decode_request::<BeginLightingOverlayReplaceRequest>()?;
-    let result = begin(service, session, req, Instant::now().as_millis()).await;
+    let result = begin(service, req, Instant::now().as_millis());
     msg.encode_response(&result)
 }
 
-async fn begin(
+fn begin(
     service: &RynkService<'_>,
-    session: &RynkSession,
     req: BeginLightingOverlayReplaceRequest,
     now_ms: u64,
 ) -> LightingOverlayTransactionResult {
-    let binding = controller(service)?;
-    let capacity = binding.overlay_capacity.min(RYNK_LIGHTING_TRANSACTION_CAPACITY as u16);
-    if req.cell_count > capacity {
-        return Err(LightingError::OverlayFull { capacity });
-    }
-    let mut state = session.lighting.lock().await;
-    state.expire(now_ms);
-    if state.active.is_some() {
-        return Err(LightingError::TransactionBusy);
-    }
-    let id = state.next_id;
-    state.next_id = state.next_id.wrapping_add(1).max(1);
-    state.expired_id = None;
-    state.active = Some(ActiveTransaction {
-        id,
-        expected_revision: req.expected_revision,
-        expected_count: req.cell_count,
-        cells: Vec::new(),
-        last_activity_ms: now_ms,
-    });
-    Ok(LightingOverlayTransaction {
-        id,
-        cell_count: req.cell_count,
-    })
+    controller(service)?.begin_overlay(req.expected_revision, req.cell_count, now_ms)
 }
 
 pub(in crate::host::rynk) async fn serve_put(
     service: &RynkService<'_>,
-    session: &RynkSession,
+    _session: &RynkSession,
     msg: &mut RynkMessage<'_>,
 ) -> Result<(), RynkError> {
     let req = msg.decode_request::<PutLightingOverlayChunkRequest>()?;
-    let result = put(service, session, req, Instant::now().as_millis()).await;
+    let result = put(service, req, Instant::now().as_millis());
     msg.encode_response(&result)
 }
 
-async fn put(
-    service: &RynkService<'_>,
-    session: &RynkSession,
-    req: PutLightingOverlayChunkRequest,
-    now_ms: u64,
-) -> LightingUnitResult {
-    controller(service)?;
-    for cell in &req.cells {
-        cell.validate()?;
-    }
-    let mut state = session.lighting.lock().await;
-    state.expire(now_ms);
-    let error = state.transaction_error(req.transaction_id);
-    let transaction = state
-        .active
-        .as_mut()
-        .filter(|transaction| transaction.id == req.transaction_id)
-        .ok_or(error)?;
-    if req.offset as usize != transaction.cells.len()
-        || transaction.cells.len() + req.cells.len() > transaction.expected_count as usize
-    {
-        return Err(LightingError::InvalidRequest);
-    }
-    transaction
-        .cells
-        .extend_from_slice(&req.cells)
-        .map_err(|_| LightingError::OverlayFull {
-            capacity: RYNK_LIGHTING_TRANSACTION_CAPACITY as u16,
-        })?;
-    transaction.last_activity_ms = now_ms;
-    Ok(())
+fn put(service: &RynkService<'_>, req: PutLightingOverlayChunkRequest, now_ms: u64) -> LightingUnitResult {
+    controller(service)?.put_overlay_chunk(req.transaction_id, req.offset, &req.cells, now_ms)
 }
 
 pub(in crate::host::rynk) async fn serve_commit(
     service: &RynkService<'_>,
-    session: &RynkSession,
+    _session: &RynkSession,
     msg: &mut RynkMessage<'_>,
 ) -> Result<(), RynkError> {
     let req = msg.decode_request::<CommitLightingOverlayReplaceRequest>()?;
-    let result = commit(service, session, req, Instant::now().as_millis()).await;
+    let result = commit(service, req, Instant::now().as_millis()).await;
     msg.encode_response(&result)
 }
 
 async fn commit(
     service: &RynkService<'_>,
-    session: &RynkSession,
     req: CommitLightingOverlayReplaceRequest,
     now_ms: u64,
 ) -> LightingStateResult {
-    let binding = controller(service)?;
-    let (expected_revision, cells) = {
-        let mut state = session.lighting.lock().await;
-        state.expire(now_ms);
-        if let Some(cached) = state.cached_commit.filter(|cached| cached.id == req.transaction_id) {
-            return Ok(cached.state);
-        }
-        let error = state.transaction_error(req.transaction_id);
-        let transaction = state
-            .active
-            .as_ref()
-            .filter(|transaction| transaction.id == req.transaction_id)
-            .ok_or(error)?;
-        if transaction.cells.len() != transaction.expected_count as usize {
-            return Err(LightingError::TransactionIncomplete {
-                expected: transaction.expected_count,
-                received: transaction.cells.len() as u16,
-            });
-        }
-        (transaction.expected_revision, transaction.cells.clone())
-    };
-
-    let result = binding.replace_overlay(expected_revision, &cells).await;
-    if let Ok(state_value) = result {
-        let mut state = session.lighting.lock().await;
-        if state
-            .active
-            .as_ref()
-            .is_some_and(|active| active.id == req.transaction_id)
-        {
-            state.active = None;
-            state.cached_commit = Some(CachedCommit {
-                id: req.transaction_id,
-                state: state_value,
-            });
-            state.expired_id = None;
-        }
-    }
-    result
+    controller(service)?.commit_overlay(req.transaction_id, now_ms).await
 }
 
 pub(in crate::host::rynk) async fn serve_abort(
     service: &RynkService<'_>,
-    session: &RynkSession,
+    _session: &RynkSession,
     msg: &mut RynkMessage<'_>,
 ) -> Result<(), RynkError> {
     let req = msg.decode_request::<AbortLightingOverlayReplaceRequest>()?;
-    let result = abort(service, session, req, Instant::now().as_millis()).await;
+    let result = abort(service, req, Instant::now().as_millis());
     msg.encode_response(&result)
 }
 
-async fn abort(
-    service: &RynkService<'_>,
-    session: &RynkSession,
-    req: AbortLightingOverlayReplaceRequest,
-    now_ms: u64,
-) -> LightingUnitResult {
-    controller(service)?;
-    let mut state = session.lighting.lock().await;
-    state.expire(now_ms);
-    if state
-        .active
-        .as_ref()
-        .is_some_and(|active| active.id == req.transaction_id)
-    {
-        state.active = None;
-        return Ok(());
-    }
-    Err(state.transaction_error(req.transaction_id))
+fn abort(service: &RynkService<'_>, req: AbortLightingOverlayReplaceRequest, now_ms: u64) -> LightingUnitResult {
+    controller(service)?.abort_overlay(req.transaction_id, now_ms)
 }
 
 #[cfg(feature = "lighting_legacy_conditional_scenes")]
@@ -1913,6 +1751,7 @@ mod tests {
         BeginLightingOverlayReplace, CommitLightingOverlayReplace, Endpoint, GetCapabilities, GetLightingKeys,
         SetLightingState,
     };
+    use rmk_types::protocol::rynk::{LightingOverlayCell, LightingState};
     use serde::Serialize;
     use serde::de::DeserializeOwned;
 
@@ -2078,9 +1917,7 @@ mod tests {
     }
 
     fn session() -> RynkSession {
-        RynkSession {
-            lighting: embassy_sync::mutex::Mutex::new(LightingTransactionState::new()),
-        }
+        RynkSession::new()
     }
 
     async fn call<E>(
@@ -2147,15 +1984,18 @@ mod tests {
 
     #[test]
     fn transaction_expiry_is_remembered() {
+        use super::super::super::lighting::{
+            ActiveOverlayTransaction, LightingTransactionState, OVERLAY_TRANSACTION_TIMEOUT_MS,
+        };
+
         let mut state = LightingTransactionState::new();
-        state.active = Some(ActiveTransaction {
+        state.active = Some(ActiveOverlayTransaction {
             id: 7,
             expected_revision: 0,
             expected_count: 0,
-            cells: Vec::new(),
             last_activity_ms: 10,
         });
-        state.expire(10 + TRANSACTION_TIMEOUT_MS);
+        state.expire(10 + OVERLAY_TRANSACTION_TIMEOUT_MS);
         assert!(state.active.is_none());
         assert_eq!(state.transaction_error(7), LightingError::TransactionExpired);
         assert_eq!(state.transaction_error(8), LightingError::InvalidTransaction);
@@ -2186,7 +2026,7 @@ mod tests {
             let device_caps = call::<GetCapabilities>(&bound, &bound_session, &()).await.unwrap();
             assert!(device_caps.lighting_enabled);
             let lighting = capabilities(bound.lighting.unwrap());
-            assert_eq!(lighting.overlay_capacity, RYNK_LIGHTING_TRANSACTION_CAPACITY as u16);
+            assert_eq!(lighting.overlay_capacity, super::super::super::lighting::RYNK_LIGHTING_TRANSACTION_CAPACITY as u16);
             assert_eq!(lighting.logical_key_count, 2);
             assert_eq!(lighting.physical_key_count, 1);
         });
@@ -2311,39 +2151,33 @@ mod tests {
                 descriptor(),
                 8,
             ));
-            let session = session();
 
             let transaction = begin(
                 &service,
-                &session,
                 BeginLightingOverlayReplaceRequest {
                     expected_revision: 5,
                     cell_count: 2,
                 },
                 10,
             )
-            .await
             .unwrap();
             let mut out_of_order = Vec::new();
             out_of_order.push(overlay_cell(10)).unwrap();
             assert_eq!(
                 put(
                     &service,
-                    &session,
                     PutLightingOverlayChunkRequest {
                         transaction_id: transaction.id,
                         offset: 1,
                         cells: out_of_order,
                     },
                     11,
-                )
-                .await,
+                ),
                 Err(LightingError::InvalidRequest)
             );
             assert_eq!(
                 commit(
                     &service,
-                    &session,
                     CommitLightingOverlayReplaceRequest {
                         transaction_id: transaction.id,
                     },
@@ -2361,7 +2195,6 @@ mod tests {
             cells.push(overlay_cell(42)).unwrap();
             put(
                 &service,
-                &session,
                 PutLightingOverlayChunkRequest {
                     transaction_id: transaction.id,
                     offset: 0,
@@ -2369,13 +2202,11 @@ mod tests {
                 },
                 13,
             )
-            .await
             .unwrap();
             let committed = state(6, 2);
             let (response, ()) = join(
                 commit(
                     &service,
-                    &session,
                     CommitLightingOverlayReplaceRequest {
                         transaction_id: transaction.id,
                     },
@@ -2383,11 +2214,11 @@ mod tests {
                 ),
                 async {
                     let pending = mailbox.receive().await;
-                    let staged = mailbox.take_replacement(pending.id).await;
+                    let staged_len = mailbox.with_replacement(pending.id, |staged| staged.len()).await;
                     match pending.command {
                         RynkLightingCommand::ReplaceOverlay { expected_revision } => {
                             assert_eq!(expected_revision, 5);
-                            assert_eq!(staged.len(), 2);
+                            assert_eq!(staged_len, 2);
                         }
                         _ => panic!("expected replacement"),
                     }
@@ -2399,7 +2230,6 @@ mod tests {
             assert_eq!(
                 commit(
                     &service,
-                    &session,
                     CommitLightingOverlayReplaceRequest {
                         transaction_id: transaction.id,
                     },
@@ -2412,25 +2242,21 @@ mod tests {
 
             let expiring = begin(
                 &service,
-                &session,
                 BeginLightingOverlayReplaceRequest {
                     expected_revision: 6,
                     cell_count: 0,
                 },
                 20,
             )
-            .await
             .unwrap();
             assert_eq!(
                 abort(
                     &service,
-                    &session,
                     AbortLightingOverlayReplaceRequest {
                         transaction_id: expiring.id,
                     },
-                    20 + TRANSACTION_TIMEOUT_MS,
-                )
-                .await,
+                    20 + super::super::super::lighting::OVERLAY_TRANSACTION_TIMEOUT_MS,
+                ),
                 Err(LightingError::TransactionExpired)
             );
         });
@@ -2474,12 +2300,12 @@ mod tests {
                 ),
                 async {
                     let pending = mailbox.receive().await;
-                    let staged = mailbox.take_replacement(pending.id).await;
+                    let is_empty = mailbox.with_replacement(pending.id, |staged| staged.is_empty()).await;
                     assert!(matches!(
                         pending.command,
                         RynkLightingCommand::ReplaceOverlay {
                             expected_revision: 9,
-                        } if staged.is_empty()
+                        } if is_empty
                     ));
                     mailbox.reply(pending.id, Ok(RynkLightingReadback::State(cleared)));
                 },

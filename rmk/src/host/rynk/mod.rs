@@ -88,23 +88,18 @@ pub struct RynkService<'a> {
     peripheral_bootloader: Option<fn(u8) -> Result<(), RynkError>>,
 }
 
-/// Per-session state that has to outlive a single dispatch. The authorization
-/// gate and the topic table are locals in [`RynkService::run`]; the
-/// lighting overlay transaction cannot be, because it spans the
-/// Begin/Put/Commit exchange.
-struct RynkSession {
-    #[cfg(feature = "lighting")]
-    lighting: embassy_sync::mutex::Mutex<crate::RawMutex, handlers::lighting::LightingTransactionState>,
-}
+/// Per-session state that has to outlive a single dispatch. Currently empty:
+/// lighting overlay transactions are staged in [`RynkLightingMailbox`] so
+/// sessions carry no overlay buffer.
+struct RynkSession;
 
 impl RynkSession {
-    fn new() -> Self {
-        Self {
-            #[cfg(feature = "lighting")]
-            lighting: embassy_sync::mutex::Mutex::new(handlers::lighting::LightingTransactionState::new()),
-        }
+    const fn new() -> Self {
+        Self
     }
 }
+
+const _: () = core::assert!(core::mem::size_of::<RynkSession>() == 0);
 
 impl<'a> RynkService<'a> {
     pub fn new(keymap: &'a KeyMap<'a>, config: &RmkConfig<'static>) -> Self {
