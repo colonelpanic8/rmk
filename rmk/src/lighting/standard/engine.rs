@@ -1,4 +1,4 @@
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 
 use rmk_types::action::LightAction;
 
@@ -79,12 +79,12 @@ pub struct StandardLightingEngine<
     animation_clock: AnimationClock,
     scene_replace: SceneReplace<SCENE_CAP>,
     scene_next_transaction: u32,
-    scene_expired_transaction: Option<u32>,
-    scene_committed_transaction: Option<u32>,
+    scene_expired_transaction: Option<NonZeroU32>,
+    scene_committed_transaction: Option<NonZeroU32>,
     runtime_conditional_scene_replace: RuntimeConditionalSceneReplace<RULE_CAP>,
     runtime_conditional_scene_next_transaction: u32,
-    runtime_conditional_scene_expired_transaction: Option<u32>,
-    runtime_conditional_scene_committed_transaction: Option<u32>,
+    runtime_conditional_scene_expired_transaction: Option<NonZeroU32>,
+    runtime_conditional_scene_committed_transaction: Option<NonZeroU32>,
     revision: u32,
     controls: LightingControls,
     output_mode: OutputMode,
@@ -94,7 +94,7 @@ pub struct StandardLightingEngine<
     wake_held: u64,
     /// Released wake layers still rendering as active, until `linger_until_ms`.
     linger_layers: u64,
-    linger_until_ms: Option<u64>,
+    linger_until_ms: Option<NonZeroU64>,
     effective_output_enabled: bool,
     output_brightness: u8,
     /// Provenance of the frame currently on the LEDs.
@@ -466,12 +466,12 @@ impl<
         let replace = &mut self.scene_replace;
         if replace.open && now_ms.saturating_sub(replace.last_activity_ms) >= SCENE_TRANSACTION_TIMEOUT_MS {
             replace.open = false;
-            self.scene_expired_transaction = Some(replace.id);
+            self.scene_expired_transaction = NonZeroU32::new(replace.id);
         }
     }
 
     fn scene_transaction_error(&self, id: u32) -> StandardError {
-        if self.scene_expired_transaction == Some(id) {
+        if self.scene_expired_transaction.is_some_and(|expired| expired.get() == id) {
             StandardError::SceneTransactionExpired
         } else {
             StandardError::InvalidSceneTransaction
@@ -550,7 +550,11 @@ impl<
     /// `changed == false` so a retried commit over a lossy link converges.
     fn commit_scene_replace(&mut self, now_ms: u64, transaction_id: u32) -> Result<bool, StandardError> {
         self.expire_scene_replace(now_ms);
-        if self.scene_committed_transaction == Some(transaction_id) && !self.scene_replace.open {
+        if self
+            .scene_committed_transaction
+            .is_some_and(|committed| committed.get() == transaction_id)
+            && !self.scene_replace.open
+        {
             return Ok(false);
         }
         let replace = self.open_scene_replace(transaction_id)?;
@@ -565,7 +569,7 @@ impl<
         self.scene_replace.table.set_policy(self.scenes.policy());
         core::mem::swap(&mut self.scenes, &mut self.scene_replace.table);
         self.scene_replace.open = false;
-        self.scene_committed_transaction = Some(transaction_id);
+        self.scene_committed_transaction = NonZeroU32::new(transaction_id);
         self.scene_expired_transaction = None;
         Ok(true)
     }
@@ -580,12 +584,15 @@ impl<
         let replace = &mut self.runtime_conditional_scene_replace;
         if replace.open && now_ms.saturating_sub(replace.last_activity_ms) >= SCENE_TRANSACTION_TIMEOUT_MS {
             replace.open = false;
-            self.runtime_conditional_scene_expired_transaction = Some(replace.id);
+            self.runtime_conditional_scene_expired_transaction = NonZeroU32::new(replace.id);
         }
     }
 
     fn runtime_conditional_scene_transaction_error(&self, id: u32) -> StandardError {
-        if self.runtime_conditional_scene_expired_transaction == Some(id) {
+        if self
+            .runtime_conditional_scene_expired_transaction
+            .is_some_and(|expired| expired.get() == id)
+        {
             StandardError::ConditionalSceneTransactionExpired
         } else {
             StandardError::InvalidConditionalSceneTransaction
@@ -662,7 +669,9 @@ impl<
         transaction_id: u32,
     ) -> Result<bool, StandardError> {
         self.expire_runtime_conditional_scene_replace(now_ms);
-        if self.runtime_conditional_scene_committed_transaction == Some(transaction_id)
+        if self
+            .runtime_conditional_scene_committed_transaction
+            .is_some_and(|committed| committed.get() == transaction_id)
             && !self.runtime_conditional_scene_replace.open
         {
             return Ok(false);
@@ -680,7 +689,7 @@ impl<
             &mut self.runtime_conditional_scene_replace.table,
         );
         self.runtime_conditional_scene_replace.open = false;
-        self.runtime_conditional_scene_committed_transaction = Some(transaction_id);
+        self.runtime_conditional_scene_committed_transaction = NonZeroU32::new(transaction_id);
         self.runtime_conditional_scene_expired_transaction = None;
         Ok(true)
     }
@@ -1319,13 +1328,17 @@ where
         let released = self.wake_held & !held;
         self.wake_held = held;
         self.linger_layers &= !held;
-        if self.linger_layers == 0 || self.linger_until_ms.is_some_and(|until| effect_now_ms >= until) {
+        if self.linger_layers == 0
+            || self
+                .linger_until_ms
+                .is_some_and(|until| effect_now_ms >= until.get())
+        {
             self.linger_layers = 0;
             self.linger_until_ms = None;
         }
         if released != 0 && self.controls.wake_linger_ms > 0 {
             self.linger_layers |= released;
-            self.linger_until_ms = Some(effect_now_ms.saturating_add(self.controls.wake_linger_ms as u64));
+            self.linger_until_ms = NonZeroU64::new(effect_now_ms.saturating_add(self.controls.wake_linger_ms as u64));
         }
         let lingered = (self.linger_layers != 0).then(|| {
             let layers = context.layers;
@@ -1425,7 +1438,7 @@ where
             0
         });
         let result = transaction.finish_with(&mut transform);
-        let next_wake_ms = match (result.next_wake_ms, *linger_until_ms) {
+        let next_wake_ms = match (result.next_wake_ms, linger_until_ms.map(NonZeroU64::get)) {
             (Some(deadline), Some(until)) => Some(deadline.min(until)),
             (deadline, until) => deadline.or(until),
         };

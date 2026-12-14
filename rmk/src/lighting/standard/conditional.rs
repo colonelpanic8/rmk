@@ -86,16 +86,15 @@ pub const CONDITIONAL_RULE_BYTES: usize = 12;
 #[derive(Copy, Clone, Debug)]
 pub struct RuntimeConditionalSceneTable<const CAP: usize> {
     bytes: [[u8; CONDITIONAL_RULE_BYTES]; CAP],
-    used: usize,
+    used: u16,
     /// Where the most recently pushed record starts.
-    last: usize,
-    len: usize,
+    last: u16,
+    len: u16,
     pub(super) pool: StylePool,
 }
 
 impl<const CAP: usize> RuntimeConditionalSceneTable<CAP> {
     pub const fn new() -> Self {
-        // Render keeps matched record offsets as u16.
         const { core::assert!(CAP * CONDITIONAL_RULE_BYTES <= u16::MAX as usize) };
         Self {
             bytes: [[0; CONDITIONAL_RULE_BYTES]; CAP],
@@ -107,7 +106,7 @@ impl<const CAP: usize> RuntimeConditionalSceneTable<CAP> {
     }
 
     pub const fn len(&self) -> usize {
-        self.len
+        self.len as usize
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -116,11 +115,11 @@ impl<const CAP: usize> RuntimeConditionalSceneTable<CAP> {
 
     /// Bytes of the packed record budget currently in use.
     pub const fn bytes_used(&self) -> usize {
-        self.used
+        self.used as usize
     }
 
     fn records(&self) -> impl Iterator<Item = (usize, Record)> + '_ {
-        records(&self.bytes.as_flattened()[..self.used])
+        records(&self.bytes.as_flattened()[..self.used as usize])
     }
 
     /// Installed rules in their semantic order, with effects resolved from the
@@ -143,26 +142,26 @@ impl<const CAP: usize> RuntimeConditionalSceneTable<CAP> {
             return Err(StandardError::ConditionalSceneFull { capacity: CAP });
         }
         pack_record(bytes, at, slot, style, conditions);
-        self.last = at;
-        self.used = end;
+        self.last = at as u16;
+        self.used = end as u16;
         Ok(())
     }
 
     pub fn push(&mut self, cell: RuntimeConditionalSceneCell) -> Result<(), StandardError> {
-        if self.len == CAP {
+        if self.len as usize == CAP {
             return Err(StandardError::ConditionalSceneFull { capacity: CAP });
         }
         // Reserve the bytes before interning, so a rule that does not fit leaves
         // the pool exactly as it was.
         let (last, used) = (self.last, self.used);
-        self.store(used, cell.slot, 0, &cell.conditions)?;
+        self.store(used as usize, cell.slot, 0, &cell.conditions)?;
         let Some(style) = self.pool.intern(cell.effect) else {
             (self.last, self.used) = (last, used);
             return Err(StandardError::ConditionalSceneFull {
                 capacity: SCENE_STYLE_CAP,
             });
         };
-        self.bytes.as_flattened_mut()[used + 2] = style;
+        self.bytes.as_flattened_mut()[used as usize + 2] = style;
         self.len += 1;
         Ok(())
     }
@@ -173,8 +172,8 @@ impl<const CAP: usize> RuntimeConditionalSceneTable<CAP> {
         if self.len == 0 {
             return Err(StandardError::InvalidConditionalSceneRequest);
         }
-        let last = self.last;
-        let mut record = unpack_record(&self.bytes.as_flattened()[last..self.used]);
+        let last = self.last as usize;
+        let mut record = unpack_record(&self.bytes.as_flattened()[last..self.used as usize]);
         amend(&mut record.conditions);
         let previous_used = self.used;
         self.store(last, record.slot, record.style, &record.conditions)
@@ -189,8 +188,8 @@ impl<const CAP: usize> RuntimeConditionalSceneTable<CAP> {
     }
 
     pub fn page(&self, offset: u16) -> RuntimeConditionalSceneChunk {
-        let start = (offset as usize).min(self.len);
-        let end = (start + CONDITIONAL_SCENE_CHUNK_SIZE).min(self.len);
+        let start = (offset as usize).min(self.len as usize);
+        let end = (start + CONDITIONAL_SCENE_CHUNK_SIZE).min(self.len as usize);
         let mut chunk = RuntimeConditionalSceneChunk::new();
         for cell in self.iter().skip(start).take(end - start) {
             chunk.push(cell).expect("page is chunk-bounded");
@@ -233,7 +232,7 @@ where
     Batteries: BatteryStatusProvider + ?Sized,
 {
     fn len(&self, input: &SourceRenderInput<'_, Context>) -> usize {
-        let bytes = &self.table.bytes.as_flattened()[..self.table.used];
+        let bytes = &self.table.bytes.as_flattened()[..self.table.used as usize];
         let mut at = 0;
         let mut count = 0;
         while at < bytes.len() {
@@ -247,7 +246,7 @@ where
     }
 
     fn slot(&self, index: usize, input: &SourceRenderInput<'_, Context>) -> LedSlot {
-        let bytes = &self.table.bytes.as_flattened()[..self.table.used];
+        let bytes = &self.table.bytes.as_flattened()[..self.table.used as usize];
         let mut at = 0;
         let mut seen = 0;
         while at < bytes.len() {
@@ -264,7 +263,7 @@ where
     }
 
     fn contribution(&mut self, index: usize, input: &SourceRenderInput<'_, Context>) -> Contribution<Rgb8> {
-        let bytes = &self.table.bytes.as_flattened()[..self.table.used];
+        let bytes = &self.table.bytes.as_flattened()[..self.table.used as usize];
         let mut at = 0;
         let mut seen = 0;
         while at < bytes.len() {
@@ -281,12 +280,12 @@ where
     }
 
     fn validate_slots(&self, frame_len: usize, input: &SourceRenderInput<'_, Context>) -> Result<(), RenderError> {
-        let bytes = &self.table.bytes.as_flattened()[..self.table.used];
+        let bytes = &self.table.bytes.as_flattened()[..self.table.used as usize];
         validate_packed_slots(bytes, self.batteries, frame_len, input)
     }
 
     fn render_into(&mut self, input: &SourceRenderInput<'_, Context>, target: &mut FrameTarget<'_, Rgb8>) {
-        let bytes = &self.table.bytes.as_flattened()[..self.table.used];
+        let bytes = &self.table.bytes.as_flattened()[..self.table.used as usize];
         let mut at = 0;
         while at < bytes.len() {
             let (matched, next) = record_matches_at(bytes, at, self.batteries, input);

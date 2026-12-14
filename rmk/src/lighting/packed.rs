@@ -363,16 +363,7 @@ where
                     _ => ChargeCondition::Any,
                 },
             };
-            let set = ConditionSet {
-                battery: Some(cond),
-                ..Default::default()
-            };
-            if !set.matches(
-                input.context,
-                batteries,
-                input.policy.output_mode,
-                input.policy.effects_enabled,
-            ) {
+            if !cond.matches(batteries) {
                 matched = false;
             }
         }
@@ -401,16 +392,7 @@ where
                 profile: b7.checked_sub(1),
                 bonded: unpack_bool(b9).map(|bonded| BondedSlotCondition { slot: b8, bonded }),
             };
-            let set = ConditionSet {
-                connection: Some(cond),
-                ..Default::default()
-            };
-            if !set.matches(
-                input.context,
-                batteries,
-                input.policy.output_mode,
-                input.policy.effects_enabled,
-            ) {
+            if !cond.matches(ctx) {
                 matched = false;
             }
         }
@@ -524,58 +506,6 @@ where
         at = next;
     }
     Ok(())
-}
-
-/// Offsets of the records whose conditions hold for one render.
-///
-/// The compositor addresses a source by match index several times per
-/// contribution, so the matches are evaluated once, before it does, rather
-/// than by re-filtering the rules for every index.
-#[derive(Copy, Clone, Debug)]
-pub(crate) struct Matches<const N: usize> {
-    offsets: [u16; N],
-    len: usize,
-}
-
-impl<const N: usize> Matches<N> {
-    pub(crate) const fn new() -> Self {
-        Self {
-            offsets: [0; N],
-            len: 0,
-        }
-    }
-
-    pub(crate) fn evaluate<Context, Batteries>(
-        &mut self,
-        bytes: &[u8],
-        batteries: &Batteries,
-        input: &RenderInput<'_, Context>,
-    ) where
-        Context: LightingContextProvider,
-        Batteries: BatteryStatusProvider + ?Sized,
-    {
-        self.len = 0;
-        let mut at = 0;
-        while at < bytes.len() {
-            if self.len >= N {
-                break;
-            }
-            let (matched, next) = record_matches_at(bytes, at, batteries, input);
-            if matched {
-                self.offsets[self.len] = at as u16;
-                self.len += 1;
-            }
-            at = next;
-        }
-    }
-
-    pub(crate) const fn len(&self) -> usize {
-        self.len
-    }
-
-    pub(crate) fn offset(&self, index: usize) -> usize {
-        self.offsets[..self.len][index] as usize
-    }
 }
 
 const fn same_color(a: Rgb8, b: Rgb8) -> bool {
@@ -748,20 +678,16 @@ impl<'a> PackedRules<'a> {
 }
 
 /// [`ConditionalScenes`](super::ConditionalScenes) over [`PackedRules`].
-/// `N` bounds the rules that can match one render; the rule count is enough.
+/// `N` is retained for source compatibility; rules stream directly from packed
+/// bytes without a per-render match buffer.
 pub struct PackedConditionalScenes<'a, Batteries: ?Sized, const N: usize> {
     rules: PackedRules<'a>,
     batteries: &'a Batteries,
-    matches: Matches<N>,
 }
 
 impl<'a, Batteries: ?Sized, const N: usize> PackedConditionalScenes<'a, Batteries, N> {
     pub const fn new(rules: PackedRules<'a>, batteries: &'a Batteries) -> Self {
-        Self {
-            rules,
-            batteries,
-            matches: Matches::new(),
-        }
+        Self { rules, batteries }
     }
 
     pub const fn rules(&self) -> PackedRules<'a> {
@@ -774,42 +700,73 @@ where
     Context: LightingContextProvider,
     Batteries: BatteryStatusProvider + ?Sized,
 {
-    fn prepare(&mut self, input: &RenderInput<'_, Context>) {
-        self.matches.evaluate(self.rules.bytes, self.batteries, input);
+    fn len(&self, input: &RenderInput<'_, Context>) -> usize {
+        let bytes = self.rules.bytes;
+        let mut at = 0;
+        let mut count = 0;
+        while at < bytes.len() {
+            let (matched, next) = record_matches_at(bytes, at, self.batteries, input);
+            if matched {
+                count += 1;
+            }
+            at = next;
+        }
+        count
     }
 
-    fn len(&self, _: &RenderInput<'_, Context>) -> usize {
-        self.matches.len()
-    }
-
-    fn slot(&self, index: usize, _: &RenderInput<'_, Context>) -> LedSlot {
-        record_slot(self.rules.bytes, self.matches.offset(index))
+    fn slot(&self, index: usize, input: &RenderInput<'_, Context>) -> LedSlot {
+        let bytes = self.rules.bytes;
+        let mut at = 0;
+        let mut seen = 0;
+        while at < bytes.len() {
+            let (matched, next) = record_matches_at(bytes, at, self.batteries, input);
+            if matched {
+                if seen == index {
+                    return record_slot(bytes, at);
+                }
+                seen += 1;
+            }
+            at = next;
+        }
+        panic!("LightingSource index must be below len")
     }
 
     fn contribution(&mut self, index: usize, input: &RenderInput<'_, Context>) -> Contribution<Rgb8> {
-        let style = self.rules.bytes[self.matches.offset(index) + 2];
-        Contribution::Opaque(self.rules.effect(style).sample(input.now_ms))
+        let bytes = self.rules.bytes;
+        let mut at = 0;
+        let mut seen = 0;
+        while at < bytes.len() {
+            let (matched, next) = record_matches_at(bytes, at, self.batteries, input);
+            if matched {
+                if seen == index {
+                    let style = bytes[at + 2];
+                    return Contribution::Opaque(self.rules.effect(style).sample(input.now_ms));
+                }
+                seen += 1;
+            }
+            at = next;
+        }
+        panic!("LightingSource index must be below len")
     }
 
-    fn validate_slots(&self, frame_len: usize, _: &RenderInput<'_, Context>) -> Result<(), RenderError> {
-        for index in 0..self.matches.len() {
-            let slot = record_slot(self.rules.bytes, self.matches.offset(index));
-            if slot.index() >= frame_len {
-                return Err(RenderError::SlotOutOfRange { slot, frame_len });
-            }
-        }
-        Ok(())
+    fn validate_slots(&self, frame_len: usize, input: &RenderInput<'_, Context>) -> Result<(), RenderError> {
+        validate_packed_slots(self.rules.bytes, self.batteries, frame_len, input)
     }
 
     fn render_into(&mut self, input: &RenderInput<'_, Context>, target: &mut FrameTarget<'_, Rgb8>) {
-        for index in 0..self.matches.len() {
-            let offset = self.matches.offset(index);
-            let slot = record_slot(self.rules.bytes, offset);
-            let style = self.rules.bytes[offset + 2];
-            target.emit(
-                slot,
-                Contribution::Opaque(self.rules.effect(style).sample(input.now_ms)),
-            );
+        let bytes = self.rules.bytes;
+        let mut at = 0;
+        while at < bytes.len() {
+            let (matched, next) = record_matches_at(bytes, at, self.batteries, input);
+            if matched {
+                let slot = record_slot(bytes, at);
+                let style = bytes[at + 2];
+                target.emit(
+                    slot,
+                    Contribution::Opaque(self.rules.effect(style).sample(input.now_ms)),
+                );
+            }
+            at = next;
         }
     }
 }

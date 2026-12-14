@@ -433,6 +433,59 @@ pub struct LightingControls {
     pub output_mode_indicator: Option<OutputModeIndicator>,
 }
 
+impl BatteryCondition {
+    pub(crate) fn matches<Batteries: BatteryStatusProvider + ?Sized>(self, batteries: &Batteries) -> bool {
+        let BatteryStatus::Available { charge_state, level } = batteries.battery_status(self.node) else {
+            return false;
+        };
+        if !matches!(
+            (self.charge, charge_state),
+            (ChargeCondition::Any, _)
+                | (ChargeCondition::Charging, ChargeState::Charging)
+                | (ChargeCondition::Discharging, ChargeState::Discharging)
+                | (ChargeCondition::Unknown, ChargeState::Unknown)
+        ) {
+            return false;
+        }
+        if self.min_level.is_none() && self.max_level.is_none() {
+            return true;
+        }
+        let Some(level) = level else {
+            return false;
+        };
+        self.min_level.is_none_or(|min| level >= min) && self.max_level.is_none_or(|max| level <= max)
+    }
+}
+
+impl ConnectionCondition {
+    pub(crate) fn matches(self, context: &LightingContext) -> bool {
+        let connection = context.connection;
+        if let Some(wanted) = self.transport {
+            let active = match connection.active {
+                Some(ConnectionType::Usb) => ActiveTransport::Usb,
+                Some(ConnectionType::Ble) => ActiveTransport::Ble,
+                None => ActiveTransport::NoneActive,
+            };
+            if active != wanted {
+                return false;
+            }
+        }
+        if self.profile.is_some_and(|profile| connection.profile != profile)
+            || self.ble_state.is_some_and(|state| connection.ble_state != state)
+        {
+            return false;
+        }
+        if let Some(wanted) = self.bonded {
+            let bonded = (context.bonded_slots >> wanted.slot) & 1 == 1;
+            if bonded != wanted.bonded {
+                return false;
+            }
+        }
+        self.usb_connected
+            .is_none_or(|wanted| connection.usb_ready == wanted)
+    }
+}
+
 impl ConditionSet {
     // Both the compiled and the runtime rule sources call this; inlined into
     // each, it costs flash a board may not have.
@@ -489,58 +542,15 @@ impl ConditionSet {
                 return false;
             }
         }
-        if let Some(condition) = self.connection {
-            let connection = context.lighting_context().connection;
-            if let Some(wanted) = condition.transport {
-                let active = match connection.active {
-                    Some(ConnectionType::Usb) => ActiveTransport::Usb,
-                    Some(ConnectionType::Ble) => ActiveTransport::Ble,
-                    None => ActiveTransport::NoneActive,
-                };
-                if active != wanted {
-                    return false;
-                }
-            }
-            if condition.profile.is_some_and(|profile| connection.profile != profile)
-                || condition.ble_state.is_some_and(|state| connection.ble_state != state)
-            {
-                return false;
-            }
-            if let Some(wanted) = condition.bonded {
-                let bonded = (context.lighting_context().bonded_slots >> wanted.slot) & 1 == 1;
-                if bonded != wanted.bonded {
-                    return false;
-                }
-            }
-            if condition
-                .usb_connected
-                .is_some_and(|wanted| connection.usb_ready != wanted)
-            {
-                return false;
-            }
+        if let Some(condition) = self.connection
+            && !condition.matches(context.lighting_context())
+        {
+            return false;
         }
         let Some(condition) = self.battery else {
             return true;
         };
-        let BatteryStatus::Available { charge_state, level } = batteries.battery_status(condition.node) else {
-            return false;
-        };
-        if !matches!(
-            (condition.charge, charge_state),
-            (ChargeCondition::Any, _)
-                | (ChargeCondition::Charging, ChargeState::Charging)
-                | (ChargeCondition::Discharging, ChargeState::Discharging)
-                | (ChargeCondition::Unknown, ChargeState::Unknown)
-        ) {
-            return false;
-        }
-        if condition.min_level.is_none() && condition.max_level.is_none() {
-            return true;
-        }
-        let Some(level) = level else {
-            return false;
-        };
-        condition.min_level.is_none_or(|min| level >= min) && condition.max_level.is_none_or(|max| level <= max)
+        condition.matches(batteries)
     }
 }
 
@@ -756,24 +766,8 @@ pub struct OverlayUpdate<E> {
     pub expires_ms: Option<u64>,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-struct OverlayEntry<E> {
-    active: bool,
-    update: OverlayUpdate<E>,
-}
-
-impl<E: Copy + Default> OverlayEntry<E> {
-    fn empty() -> Self {
-        Self {
-            active: false,
-            update: OverlayUpdate {
-                slot: LedSlot(0),
-                effect: E::default(),
-                expires_ms: None,
-            },
-        }
-    }
-}
+const OVERLAY_ACTIVE: u8 = 1 << 0;
+const OVERLAY_HAS_EXPIRY: u8 = 1 << 1;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum OverlayError {
@@ -786,40 +780,69 @@ pub enum OverlayError {
 /// than a privileged side channel, so priority and occlusion rules stay
 /// uniform.
 pub struct TtlOverlay<E, const CAP: usize> {
-    entries: [OverlayEntry<E>; CAP],
+    expires_ms: [u64; CAP],
+    effects: [E; CAP],
+    slots: [LedSlot; CAP],
+    flags: [u8; CAP],
 }
 
 impl<E: Copy + Default, const CAP: usize> TtlOverlay<E, CAP> {
     pub fn new() -> Self {
         Self {
-            entries: [OverlayEntry::empty(); CAP],
+            expires_ms: [0; CAP],
+            effects: [E::default(); CAP],
+            slots: [LedSlot(0); CAP],
+            flags: [0; CAP],
+        }
+    }
+
+    fn is_active(&self, index: usize) -> bool {
+        self.flags[index] & OVERLAY_ACTIVE != 0
+    }
+
+    fn expires_at(&self, index: usize) -> Option<u64> {
+        (self.flags[index] & OVERLAY_HAS_EXPIRY != 0).then_some(self.expires_ms[index])
+    }
+
+    fn update_at(&self, index: usize) -> OverlayUpdate<E> {
+        OverlayUpdate {
+            slot: self.slots[index],
+            effect: self.effects[index],
+            expires_ms: self.expires_at(index),
+        }
+    }
+
+    fn write(&mut self, index: usize, update: OverlayUpdate<E>) {
+        self.slots[index] = update.slot;
+        self.effects[index] = update.effect;
+        match update.expires_ms {
+            Some(expires_ms) => {
+                self.expires_ms[index] = expires_ms;
+                self.flags[index] = OVERLAY_ACTIVE | OVERLAY_HAS_EXPIRY;
+            }
+            None => {
+                self.expires_ms[index] = 0;
+                self.flags[index] = OVERLAY_ACTIVE;
+            }
         }
     }
 
     pub fn set(&mut self, now_ms: u64, update: OverlayUpdate<E>) -> Result<(), OverlayError> {
         self.prune_expired(now_ms);
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.active && entry.update.slot == update.slot)
-        {
-            entry.update = update;
+        if let Some(index) = (0..CAP).find(|&i| self.is_active(i) && self.slots[i] == update.slot) {
+            self.write(index, update);
             return Ok(());
         }
-        let Some(entry) = self.entries.iter_mut().find(|entry| !entry.active) else {
+        let Some(index) = (0..CAP).find(|&i| !self.is_active(i)) else {
             return Err(OverlayError::Full);
         };
-        *entry = OverlayEntry { active: true, update };
+        self.write(index, update);
         Ok(())
     }
 
     pub fn unset(&mut self, slot: LedSlot) -> bool {
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.active && entry.update.slot == slot)
-        {
-            entry.active = false;
+        if let Some(index) = (0..CAP).find(|&i| self.is_active(i) && self.slots[i] == slot) {
+            self.flags[index] = 0;
             true
         } else {
             false
@@ -827,9 +850,7 @@ impl<E: Copy + Default, const CAP: usize> TtlOverlay<E, CAP> {
     }
 
     pub fn clear(&mut self) {
-        for entry in &mut self.entries {
-            entry.active = false;
-        }
+        self.flags.fill(0);
     }
 
     /// Atomically replace the overlay; validation happens before mutation.
@@ -846,24 +867,24 @@ impl<E: Copy + Default, const CAP: usize> TtlOverlay<E, CAP> {
             }
         }
         self.clear();
-        for (entry, update) in self.entries.iter_mut().zip(updates.iter().copied()) {
+        for (index, update) in updates.iter().copied().enumerate() {
             if !update.expires_ms.is_some_and(|expires| expires <= now_ms) {
-                *entry = OverlayEntry { active: true, update };
+                self.write(index, update);
             }
         }
         Ok(())
     }
 
     pub fn prune_expired(&mut self, now_ms: u64) {
-        for entry in &mut self.entries {
-            if entry.active && entry.update.expires_ms.is_some_and(|expires| expires <= now_ms) {
-                entry.active = false;
+        for index in 0..CAP {
+            if self.flags[index] == (OVERLAY_ACTIVE | OVERLAY_HAS_EXPIRY) && self.expires_ms[index] <= now_ms {
+                self.flags[index] = 0;
             }
         }
     }
 
     pub fn active_len(&self) -> usize {
-        self.entries.iter().filter(|entry| entry.active).count()
+        self.flags.iter().filter(|&&f| f & OVERLAY_ACTIVE != 0).count()
     }
 
     /// Iterate the currently stored absolute updates in stable slot order.
@@ -873,16 +894,12 @@ impl<E: Copy + Default, const CAP: usize> TtlOverlay<E, CAP> {
     /// engine snapshot, convert absolute expiries to remaining TTLs, and
     /// choose its own bounded wire representation.
     pub fn active_updates(&self) -> impl Iterator<Item = OverlayUpdate<E>> + '_ {
-        self.entries
-            .iter()
-            .filter(|entry| entry.active)
-            .map(|entry| entry.update)
+        (0..CAP).filter(|&i| self.is_active(i)).map(|i| self.update_at(i))
     }
 
-    fn active_entry(&self, wanted: usize) -> &OverlayEntry<E> {
-        self.entries
-            .iter()
-            .filter(|entry| entry.active)
+    fn active_index(&self, wanted: usize) -> usize {
+        (0..CAP)
+            .filter(|&i| self.is_active(i))
             .nth(wanted)
             .expect("LightingSource index must be below len")
     }
@@ -903,25 +920,26 @@ where
     }
 
     fn slot(&self, index: usize, _: &RenderInput<'_, Context>) -> LedSlot {
-        self.active_entry(index).update.slot
+        self.slots[self.active_index(index)]
     }
 
     fn contribution(&mut self, index: usize, input: &RenderInput<'_, Context>) -> Contribution<C> {
-        let update = self.active_entry(index).update;
-        if update.expires_ms.is_some_and(|expires| expires <= input.now_ms) {
+        let index = self.active_index(index);
+        let expires_ms = self.expires_at(index);
+        if expires_ms.is_some_and(|expires| expires <= input.now_ms) {
             Contribution::Transparent { next_change_ms: None }
         } else {
-            let mut sample = update.effect.sample(input.now_ms);
-            sample.next_change_ms = earliest(sample.next_change_ms, update.expires_ms);
+            let mut sample = self.effects[index].sample(input.now_ms);
+            sample.next_change_ms = earliest(sample.next_change_ms, expires_ms);
             Contribution::Opaque(sample)
         }
     }
 
     fn validate_slots(&self, frame_len: usize, _: &RenderInput<'_, Context>) -> Result<(), RenderError> {
-        for entry in &self.entries {
-            if entry.active && entry.update.slot.index() >= frame_len {
+        for index in 0..CAP {
+            if self.is_active(index) && self.slots[index].index() >= frame_len {
                 return Err(RenderError::SlotOutOfRange {
-                    slot: entry.update.slot,
+                    slot: self.slots[index],
                     frame_len,
                 });
             }
@@ -933,19 +951,19 @@ where
     where
         C: Copy,
     {
-        for entry in &self.entries {
-            if !entry.active {
+        for index in 0..CAP {
+            if !self.is_active(index) {
                 continue;
             }
-            let update = entry.update;
-            let contribution = if update.expires_ms.is_some_and(|expires| expires <= input.now_ms) {
+            let expires_ms = self.expires_at(index);
+            let contribution = if expires_ms.is_some_and(|expires| expires <= input.now_ms) {
                 Contribution::Transparent { next_change_ms: None }
             } else {
-                let mut sample = update.effect.sample(input.now_ms);
-                sample.next_change_ms = earliest(sample.next_change_ms, update.expires_ms);
+                let mut sample = self.effects[index].sample(input.now_ms);
+                sample.next_change_ms = earliest(sample.next_change_ms, expires_ms);
                 Contribution::Opaque(sample)
             };
-            target.emit(update.slot, contribution);
+            target.emit(self.slots[index], contribution);
         }
     }
 }
@@ -1308,6 +1326,45 @@ mod tests {
         tx.apply(0, &mut overlay).unwrap();
         tx.finish();
         assert_eq!(frame.as_slice(), &[Rgb8::BLACK, GREEN]);
+    }
+
+    #[test]
+    fn ttl_overlay_distinguishes_zero_max_and_no_expiry() {
+        let mut overlay = TtlOverlay::<BuiltinEffect, 3>::new();
+        let zero = OverlayUpdate {
+            slot: LedSlot(0),
+            effect: BuiltinEffect::solid(RED),
+            expires_ms: Some(0),
+        };
+        let max = OverlayUpdate {
+            slot: LedSlot(1),
+            effect: BuiltinEffect::solid(GREEN),
+            expires_ms: Some(u64::MAX),
+        };
+        let forever = OverlayUpdate {
+            slot: LedSlot(2),
+            effect: BuiltinEffect::solid(BLUE),
+            expires_ms: None,
+        };
+        overlay.set(0, zero).unwrap();
+        overlay.set(0, max).unwrap();
+        // Second set pruned `zero` (expires_ms == Some(0) <= now_ms == 0).
+        assert_eq!(overlay.active_len(), 1);
+        overlay.set(0, zero).unwrap();
+        overlay.set(0, forever).unwrap();
+        // Third set also pruned `zero`; set `zero` last to verify readback of Some(0).
+        overlay.set(0, zero).unwrap();
+        assert_eq!(overlay.active_updates().collect::<std::vec::Vec<_>>(), [max, forever, zero]);
+
+        let compositor = Compositor::<Rgb8, 3>::new(Rgb8::BLACK);
+        let mut frame = LogicalFrame::new(Rgb8::BLACK);
+        let mut tx = compositor.begin(0, &(), RenderPolicy::default(), Rgb8::BLACK, &mut frame);
+        tx.apply(0, &mut overlay).unwrap();
+        assert_eq!(tx.finish().next_wake_ms, Some(u64::MAX));
+        assert_eq!(frame.as_slice(), &[Rgb8::BLACK, GREEN, BLUE]);
+
+        overlay.prune_expired(u64::MAX);
+        assert_eq!(overlay.active_updates().collect::<std::vec::Vec<_>>(), [forever]);
     }
 
     #[test]
