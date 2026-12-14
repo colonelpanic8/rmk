@@ -67,6 +67,22 @@ impl<BUS: SpiBus, CS: OutputPin> W25qNorFlash<BUS, CS> {
         res.map_err(W25qError::Spi)
     }
 
+    /// Run one chip-select-framed write transaction: write `header`, then
+    /// `data` without copying both into a combined buffer.
+    async fn write_transaction(&mut self, header: &[u8], data: &[u8]) -> Result<(), W25qError<BUS::Error>> {
+        self.cs.set_low().ok();
+        let res = async {
+            self.bus.write(header).await?;
+            if !data.is_empty() {
+                self.bus.write(data).await?;
+            }
+            self.bus.flush().await
+        }
+        .await;
+        self.cs.set_high().ok();
+        res.map_err(W25qError::Spi)
+    }
+
     /// Wait until the write-in-progress bit clears. Datasheet worst case for
     /// a 64 KiB block erase is ~400 ms; the 10 s deadline leaves ample margin
     /// before reporting a stuck chip instead of spinning forever.
@@ -135,11 +151,7 @@ impl<BUS: SpiBus, CS: OutputPin> W25qNorFlash<BUS, CS> {
     async fn page_program(&mut self, addr: u32, data: &[u8]) -> Result<(), W25qError<BUS::Error>> {
         self.write_enable().await?;
         let (header, header_len) = self.address_header(CMD_PAGE_PROGRAM, CMD_PAGE_PROGRAM_4B, addr);
-        let total = header_len + data.len();
-        let mut tx_buf = [0u8; 5 + PAGE_SIZE as usize];
-        tx_buf[..header_len].copy_from_slice(&header[..header_len]);
-        tx_buf[header_len..total].copy_from_slice(data);
-        self.transaction(&tx_buf[..total], &mut []).await?;
+        self.write_transaction(&header[..header_len], data).await?;
         self.wait_wip().await
     }
 }
