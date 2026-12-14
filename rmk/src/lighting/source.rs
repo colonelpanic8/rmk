@@ -1,7 +1,7 @@
 use rmk_types::ble::BleState;
 use rmk_types::connection::ConnectionType;
 
-use super::compositor::{Contribution, LightingSource, RenderInput};
+use super::compositor::{Contribution, FrameTarget, LightingSource, RenderError, RenderInput};
 use super::context::{IndicatorState, LightingContext, LightingContextProvider, SplitForce};
 use super::effect::{BuiltinEffect, EffectSample, LightingEffect};
 use super::topology::LedSlot;
@@ -72,6 +72,39 @@ impl<'a, E> LayerScenes<'a, E> {
         self.scenes
             .iter()
             .flat_map(|scene| scene.cells.iter().map(move |cell| (scene.layer, cell)))
+    }
+
+    fn for_each_active_scene<'b>(&'b self, context: &LightingContext, mut visit: impl FnMut(&'b [SceneCell<E>])) {
+        let effective = context.layers.effective;
+        let visit_layer = |layer: u8, visit: &mut dyn FnMut(&'b [SceneCell<E>])| {
+            for scene in self.scenes {
+                if scene.layer == layer && !scene.cells.is_empty() {
+                    visit(scene.cells);
+                }
+            }
+        };
+        match self.policy {
+            LayerPolicy::EffectiveOnly => visit_layer(effective, &mut visit),
+            LayerPolicy::ActiveStack => {
+                let default = context.layers.default;
+                visit_layer(default, &mut visit);
+                let mut mask = context.layers.active_bits();
+                if default < super::context::LayerState::CAPACITY {
+                    mask &= !(1u64 << default);
+                }
+                if effective < super::context::LayerState::CAPACITY {
+                    mask &= !(1u64 << effective);
+                }
+                while mask != 0 {
+                    let layer = mask.trailing_zeros() as u8;
+                    mask &= mask - 1;
+                    visit_layer(layer, &mut visit);
+                }
+                if effective != default {
+                    visit_layer(effective, &mut visit);
+                }
+            }
+        }
     }
 
     fn cell_for_layer(&self, layer: u8, wanted: &mut usize) -> Option<&SceneCell<E>> {
@@ -148,6 +181,41 @@ where
                 .effect
                 .sample(input.now_ms),
         )
+    }
+
+    fn validate_slots(&self, frame_len: usize, input: &RenderInput<'_, Context>) -> Result<(), RenderError> {
+        if self.scenes.is_empty() {
+            return Ok(());
+        }
+        let mut err = Ok(());
+        self.for_each_active_scene(input.context.lighting_context(), |cells| {
+            if err.is_ok() {
+                for cell in cells {
+                    if cell.slot.index() >= frame_len {
+                        err = Err(RenderError::SlotOutOfRange {
+                            slot: cell.slot,
+                            frame_len,
+                        });
+                        return;
+                    }
+                }
+            }
+        });
+        err
+    }
+
+    fn render_into(&mut self, input: &RenderInput<'_, Context>, target: &mut FrameTarget<'_, C>)
+    where
+        C: Copy,
+    {
+        if self.scenes.is_empty() {
+            return;
+        }
+        self.for_each_active_scene(input.context.lighting_context(), |cells| {
+            for cell in cells {
+                target.emit(cell.slot, Contribution::Opaque(cell.effect.sample(input.now_ms)));
+            }
+        });
     }
 }
 
@@ -551,6 +619,41 @@ where
     fn contribution(&mut self, index: usize, input: &RenderInput<'_, Context>) -> Contribution<C> {
         Contribution::Opaque(self.cell_at(input, index).effect.sample(input.now_ms))
     }
+
+    fn validate_slots(&self, frame_len: usize, input: &RenderInput<'_, Context>) -> Result<(), RenderError> {
+        for cell in self.cells {
+            if cell.slot.index() >= frame_len
+                && cell.conditions.matches(
+                    input.context,
+                    self.batteries,
+                    input.policy.output_mode,
+                    input.policy.effects_enabled,
+                )
+            {
+                return Err(RenderError::SlotOutOfRange {
+                    slot: cell.slot,
+                    frame_len,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn render_into(&mut self, input: &RenderInput<'_, Context>, target: &mut FrameTarget<'_, C>)
+    where
+        C: Copy,
+    {
+        for cell in self.cells {
+            if cell.conditions.matches(
+                input.context,
+                self.batteries,
+                input.policy.output_mode,
+                input.policy.effects_enabled,
+            ) {
+                target.emit(cell.slot, Contribution::Opaque(cell.effect.sample(input.now_ms)));
+            }
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -811,6 +914,38 @@ where
             let mut sample = update.effect.sample(input.now_ms);
             sample.next_change_ms = earliest(sample.next_change_ms, update.expires_ms);
             Contribution::Opaque(sample)
+        }
+    }
+
+    fn validate_slots(&self, frame_len: usize, _: &RenderInput<'_, Context>) -> Result<(), RenderError> {
+        for entry in &self.entries {
+            if entry.active && entry.update.slot.index() >= frame_len {
+                return Err(RenderError::SlotOutOfRange {
+                    slot: entry.update.slot,
+                    frame_len,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn render_into(&mut self, input: &RenderInput<'_, Context>, target: &mut FrameTarget<'_, C>)
+    where
+        C: Copy,
+    {
+        for entry in &self.entries {
+            if !entry.active {
+                continue;
+            }
+            let update = entry.update;
+            let contribution = if update.expires_ms.is_some_and(|expires| expires <= input.now_ms) {
+                Contribution::Transparent { next_change_ms: None }
+            } else {
+                let mut sample = update.effect.sample(input.now_ms);
+                sample.next_change_ms = earliest(sample.next_change_ms, update.expires_ms);
+                Contribution::Opaque(sample)
+            };
+            target.emit(update.slot, contribution);
         }
     }
 }

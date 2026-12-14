@@ -1,10 +1,14 @@
 #[allow(unused_imports)]
 use super::*;
 use crate::lighting::Rgb8;
-use crate::lighting::compositor::{Contribution, LightingSource, RenderInput as SourceRenderInput};
+use crate::lighting::compositor::{
+    Contribution, FrameTarget, LightingSource, RenderError, RenderInput as SourceRenderInput,
+};
 use crate::lighting::context::LightingContextProvider;
 use crate::lighting::effect::{BuiltinEffect, LightingEffect};
-use crate::lighting::packed::{Matches, Record, pack_record, record_len, record_slot, records, unpack_record};
+use crate::lighting::packed::{
+    Record, pack_record, record_len, record_matches_at, record_slot, records, unpack_record, validate_packed_slots,
+};
 use crate::lighting::source::{BatteryStatusProvider, ConditionSet};
 use crate::lighting::topology::LedSlot;
 
@@ -220,7 +224,6 @@ impl<const CAP: usize> Eq for RuntimeConditionalSceneTable<CAP> {}
 pub(super) struct RuntimeConditionalSource<'a, Batteries: ?Sized, const CAP: usize> {
     pub(super) table: &'a RuntimeConditionalSceneTable<CAP>,
     pub(super) batteries: &'a Batteries,
-    pub(super) matches: Matches<CAP>,
 }
 
 impl<Context, Batteries, const CAP: usize> LightingSource<Rgb8, Context>
@@ -229,22 +232,71 @@ where
     Context: LightingContextProvider,
     Batteries: BatteryStatusProvider + ?Sized,
 {
-    fn prepare(&mut self, input: &SourceRenderInput<'_, Context>) {
+    fn len(&self, input: &SourceRenderInput<'_, Context>) -> usize {
         let bytes = &self.table.bytes.as_flattened()[..self.table.used];
-        self.matches.evaluate(bytes, self.batteries, input);
+        let mut at = 0;
+        let mut count = 0;
+        while at < bytes.len() {
+            let (matched, next) = record_matches_at(bytes, at, self.batteries, input);
+            if matched {
+                count += 1;
+            }
+            at = next;
+        }
+        count
     }
 
-    fn len(&self, _: &SourceRenderInput<'_, Context>) -> usize {
-        self.matches.len()
-    }
-
-    fn slot(&self, index: usize, _: &SourceRenderInput<'_, Context>) -> LedSlot {
-        record_slot(self.table.bytes.as_flattened(), self.matches.offset(index))
+    fn slot(&self, index: usize, input: &SourceRenderInput<'_, Context>) -> LedSlot {
+        let bytes = &self.table.bytes.as_flattened()[..self.table.used];
+        let mut at = 0;
+        let mut seen = 0;
+        while at < bytes.len() {
+            let (matched, next) = record_matches_at(bytes, at, self.batteries, input);
+            if matched {
+                if seen == index {
+                    return record_slot(bytes, at);
+                }
+                seen += 1;
+            }
+            at = next;
+        }
+        panic!("LightingSource index must be below len")
     }
 
     fn contribution(&mut self, index: usize, input: &SourceRenderInput<'_, Context>) -> Contribution<Rgb8> {
-        let effect = self.table.effect_at(self.matches.offset(index));
-        Contribution::Opaque(effect.sample(input.now_ms))
+        let bytes = &self.table.bytes.as_flattened()[..self.table.used];
+        let mut at = 0;
+        let mut seen = 0;
+        while at < bytes.len() {
+            let (matched, next) = record_matches_at(bytes, at, self.batteries, input);
+            if matched {
+                if seen == index {
+                    return Contribution::Opaque(self.table.effect_at(at).sample(input.now_ms));
+                }
+                seen += 1;
+            }
+            at = next;
+        }
+        panic!("LightingSource index must be below len")
+    }
+
+    fn validate_slots(&self, frame_len: usize, input: &SourceRenderInput<'_, Context>) -> Result<(), RenderError> {
+        let bytes = &self.table.bytes.as_flattened()[..self.table.used];
+        validate_packed_slots(bytes, self.batteries, frame_len, input)
+    }
+
+    fn render_into(&mut self, input: &SourceRenderInput<'_, Context>, target: &mut FrameTarget<'_, Rgb8>) {
+        let bytes = &self.table.bytes.as_flattened()[..self.table.used];
+        let mut at = 0;
+        while at < bytes.len() {
+            let (matched, next) = record_matches_at(bytes, at, self.batteries, input);
+            if matched {
+                let slot = record_slot(bytes, at);
+                let effect = self.table.effect_at(at);
+                target.emit(slot, Contribution::Opaque(effect.sample(input.now_ms)));
+            }
+            at = next;
+        }
     }
 }
 

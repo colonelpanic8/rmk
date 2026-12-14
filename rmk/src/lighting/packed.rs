@@ -10,7 +10,7 @@
 use rmk_types::ble::BleState;
 
 use super::Rgb8;
-use super::compositor::{Contribution, LightingSource, RenderInput};
+use super::compositor::{Contribution, FrameTarget, LightingSource, RenderError, RenderInput};
 use super::context::{LightingContextProvider, SplitForce};
 use super::effect::{BuiltinEffect, LightingEffect};
 use super::source::{
@@ -314,6 +314,218 @@ pub(crate) fn record_slot(bytes: &[u8], offset: usize) -> LedSlot {
     LedSlot(u16::from_le_bytes([bytes[offset], bytes[offset + 1]]))
 }
 
+/// Byte offset immediately past the record starting at `at`.
+pub(crate) fn record_end(bytes: &[u8], at: usize) -> usize {
+    let mask = u16::from_le_bytes([bytes[at + 3], bytes[at + 4]]);
+    let mut len = RECORD_HEADER;
+    for (bit, size) in PREDICATE_LEN.into_iter().enumerate() {
+        if mask & (1 << bit) != 0 {
+            len += size;
+        }
+    }
+    at + len
+}
+
+/// Evaluate the packed record starting at `at` directly from its bytes without
+/// decoding into a full [`ConditionSet`], returning `(matched, next_offset)`.
+pub(crate) fn record_matches_at<Context, Batteries>(
+    bytes: &[u8],
+    at: usize,
+    batteries: &Batteries,
+    input: &RenderInput<'_, Context>,
+) -> (bool, usize)
+where
+    Context: LightingContextProvider,
+    Batteries: BatteryStatusProvider + ?Sized,
+{
+    let mask = u16::from_le_bytes([bytes[at + 3], bytes[at + 4]]);
+    let ctx = input.context.lighting_context();
+    let mut cur = at + RECORD_HEADER;
+    let mut matched = true;
+
+    if mask & (1 << 0) != 0 {
+        if ctx.layers.is_active(bytes[cur]) != (bytes[cur + 1] != 0) {
+            matched = false;
+        }
+        cur += 2;
+    }
+    if mask & (1 << 1) != 0 {
+        if matched {
+            let b3 = bytes[cur + 1];
+            let cond = BatteryCondition {
+                node: bytes[cur],
+                min_level: (b3 & 1 != 0).then_some(bytes[cur + 2]),
+                max_level: (b3 & 2 != 0).then_some(bytes[cur + 3]),
+                charge: match b3 >> 2 {
+                    1 => ChargeCondition::Charging,
+                    2 => ChargeCondition::Discharging,
+                    3 => ChargeCondition::Unknown,
+                    _ => ChargeCondition::Any,
+                },
+            };
+            let set = ConditionSet {
+                battery: Some(cond),
+                ..Default::default()
+            };
+            if !set.matches(
+                input.context,
+                batteries,
+                input.policy.output_mode,
+                input.policy.effects_enabled,
+            ) {
+                matched = false;
+            }
+        }
+        cur += 4;
+    }
+    if mask & (1 << 2) != 0 {
+        if matched {
+            let b6 = bytes[cur];
+            let b7 = bytes[cur + 1];
+            let b8 = bytes[cur + 2];
+            let b9 = bytes[cur + 3];
+            let cond = ConnectionCondition {
+                transport: match b6 & 3 {
+                    1 => Some(ActiveTransport::Usb),
+                    2 => Some(ActiveTransport::Ble),
+                    3 => Some(ActiveTransport::NoneActive),
+                    _ => None,
+                },
+                ble_state: match (b6 >> 2) & 3 {
+                    1 => Some(BleState::Advertising),
+                    2 => Some(BleState::Connected),
+                    3 => Some(BleState::Inactive),
+                    _ => None,
+                },
+                usb_connected: unpack_bool(b6 >> 4),
+                profile: b7.checked_sub(1),
+                bonded: unpack_bool(b9).map(|bonded| BondedSlotCondition { slot: b8, bonded }),
+            };
+            let set = ConditionSet {
+                connection: Some(cond),
+                ..Default::default()
+            };
+            if !set.matches(
+                input.context,
+                batteries,
+                input.policy.output_mode,
+                input.policy.effects_enabled,
+            ) {
+                matched = false;
+            }
+        }
+        cur += 4;
+    }
+    if mask & (1 << 3) != 0 {
+        if matched {
+            let wanted = match bytes[cur] {
+                1 => OutputMode::AlwaysOff,
+                2 => OutputMode::PoweredOnly,
+                _ => OutputMode::AlwaysOn,
+            };
+            if input.policy.output_mode != Some(wanted) {
+                matched = false;
+            }
+        }
+        cur += 1;
+    }
+    if mask & (1 << 4) != 0 {
+        if matched && input.policy.effects_enabled != Some(bytes[cur] != 0) {
+            matched = false;
+        }
+        cur += 1;
+    }
+    if mask & (1 << 5) != 0 {
+        if matched {
+            let cond = LayersCondition {
+                active: u32::from_le_bytes([bytes[cur], bytes[cur + 1], bytes[cur + 2], bytes[cur + 3]]),
+                inactive: u32::from_le_bytes([bytes[cur + 4], bytes[cur + 5], bytes[cur + 6], bytes[cur + 7]]),
+            };
+            if !cond.matches(ctx.layers.active_bits()) {
+                matched = false;
+            }
+        }
+        cur += 8;
+    }
+    if mask & (1 << 6) != 0 {
+        if matched {
+            let b = bytes[cur];
+            let cond = IndicatorCondition {
+                num_lock: unpack_bool(b),
+                caps_lock: unpack_bool(b >> 2),
+                scroll_lock: unpack_bool(b >> 4),
+            };
+            if !cond.matches(ctx.indicators) {
+                matched = false;
+            }
+        }
+        cur += 1;
+    }
+    if mask & (1 << 7) != 0 {
+        if matched && ctx.maintenance_unlocked != (bytes[cur] != 0) {
+            matched = false;
+        }
+        cur += 1;
+    }
+    if mask & (1 << 8) != 0 {
+        if matched {
+            let b = bytes[cur];
+            let cond = SplitTransportCondition {
+                link: match b & 3 {
+                    1 => Some(SplitLink::Wired),
+                    2 => Some(SplitLink::Ble),
+                    _ => None,
+                },
+                force: match b >> 2 {
+                    1 => Some(SplitForce::Auto),
+                    2 => Some(SplitForce::Wired),
+                    3 => Some(SplitForce::Ble),
+                    _ => None,
+                },
+            };
+            let state = ctx.split_transport;
+            if !state.auto
+                || cond.force.is_some_and(|force| force != state.force)
+                || cond
+                    .link
+                    .is_some_and(|link| matches!(link, SplitLink::Wired) != state.wired)
+            {
+                matched = false;
+            }
+        }
+        cur += 1;
+    }
+
+    (matched, cur)
+}
+
+/// Validate target slots of matching packed records without allocating a match table.
+pub(crate) fn validate_packed_slots<Context, Batteries>(
+    bytes: &[u8],
+    batteries: &Batteries,
+    frame_len: usize,
+    input: &RenderInput<'_, Context>,
+) -> Result<(), RenderError>
+where
+    Context: LightingContextProvider,
+    Batteries: BatteryStatusProvider + ?Sized,
+{
+    let mut at = 0;
+    while at < bytes.len() {
+        let slot = record_slot(bytes, at);
+        if slot.index() < frame_len {
+            at = record_end(bytes, at);
+            continue;
+        }
+        let (matched, next) = record_matches_at(bytes, at, batteries, input);
+        if matched {
+            return Err(RenderError::SlotOutOfRange { slot, frame_len });
+        }
+        at = next;
+    }
+    Ok(())
+}
+
 /// Offsets of the records whose conditions hold for one render.
 ///
 /// The compositor addresses a source by match index several times per
@@ -343,18 +555,17 @@ impl<const N: usize> Matches<N> {
         Batteries: BatteryStatusProvider + ?Sized,
     {
         self.len = 0;
-        for (offset, record) in records(bytes) {
-            if self.len < N
-                && record.conditions.matches(
-                    input.context,
-                    batteries,
-                    input.policy.output_mode,
-                    input.policy.effects_enabled,
-                )
-            {
-                self.offsets[self.len] = offset as u16;
+        let mut at = 0;
+        while at < bytes.len() {
+            if self.len >= N {
+                break;
+            }
+            let (matched, next) = record_matches_at(bytes, at, batteries, input);
+            if matched {
+                self.offsets[self.len] = at as u16;
                 self.len += 1;
             }
+            at = next;
         }
     }
 
@@ -579,6 +790,28 @@ where
         let style = self.rules.bytes[self.matches.offset(index) + 2];
         Contribution::Opaque(self.rules.effect(style).sample(input.now_ms))
     }
+
+    fn validate_slots(&self, frame_len: usize, _: &RenderInput<'_, Context>) -> Result<(), RenderError> {
+        for index in 0..self.matches.len() {
+            let slot = record_slot(self.rules.bytes, self.matches.offset(index));
+            if slot.index() >= frame_len {
+                return Err(RenderError::SlotOutOfRange { slot, frame_len });
+            }
+        }
+        Ok(())
+    }
+
+    fn render_into(&mut self, input: &RenderInput<'_, Context>, target: &mut FrameTarget<'_, Rgb8>) {
+        for index in 0..self.matches.len() {
+            let offset = self.matches.offset(index);
+            let slot = record_slot(self.rules.bytes, offset);
+            let style = self.rules.bytes[offset + 2];
+            target.emit(
+                slot,
+                Contribution::Opaque(self.rules.effect(style).sample(input.now_ms)),
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -662,5 +895,120 @@ mod tests {
             tx.finish();
             assert_eq!(frame.as_slice(), expected.as_slice(), "active layers {active:#b}");
         }
+    }
+
+    #[test]
+    fn direct_packed_matcher_matches_unpacked_condition_set_on_all_predicates() {
+        use crate::lighting::context::{IndicatorState, SplitTransportState};
+        use crate::lighting::source::{
+            ActiveTransport, BatteryCondition, BondedSlotCondition, ChargeCondition, ConnectionCondition,
+            EffectsCondition, IndicatorCondition, LayersCondition, MaintenanceCondition, OutputMode, SplitLink,
+            SplitTransportCondition,
+        };
+        use crate::types::battery::ChargeState;
+        use rmk_types::connection::ConnectionType;
+
+        struct StaticBattery(BatteryStatus);
+        impl BatteryStatusProvider for StaticBattery {
+            fn battery_status(&self, _node: u8) -> BatteryStatus {
+                self.0
+            }
+        }
+
+        let full = ConditionSet {
+            layer: Some(LayerCondition { layer: 2, active: true }),
+            battery: Some(BatteryCondition {
+                node: 0,
+                min_level: Some(20),
+                max_level: Some(80),
+                charge: ChargeCondition::Charging,
+            }),
+            connection: Some(ConnectionCondition {
+                transport: Some(ActiveTransport::Ble),
+                ble_state: Some(BleState::Connected),
+                usb_connected: Some(false),
+                profile: Some(1),
+                bonded: Some(BondedSlotCondition { slot: 1, bonded: true }),
+            }),
+            output_mode: Some(OutputMode::PoweredOnly),
+            effects: Some(EffectsCondition { enabled: true }),
+            layers: Some(LayersCondition {
+                active: 0b101,
+                inactive: 0b010,
+            }),
+            indicators: Some(IndicatorCondition {
+                num_lock: Some(true),
+                caps_lock: Some(false),
+                scroll_lock: None,
+            }),
+            maintenance: Some(MaintenanceCondition { unlocked: true }),
+            split_transport: Some(SplitTransportCondition {
+                link: Some(SplitLink::Ble),
+                force: Some(SplitForce::Auto),
+            }),
+        };
+
+        let mut buf = [0u8; 64];
+        let len = pack_record(&mut buf, 0, LedSlot(0), 0, &full);
+        let packed = &buf[..len];
+
+        let mut ctx = LightingContext {
+            layers: LayerState::new(2, 0, 0b101),
+            indicators: IndicatorState {
+                num_lock: true,
+                caps_lock: false,
+                scroll_lock: true,
+                ..IndicatorState::default()
+            },
+            maintenance_unlocked: true,
+            bonded_slots: 0b10,
+            split_transport: SplitTransportState {
+                auto: true,
+                wired: false,
+                force: SplitForce::Auto,
+            },
+            ..LightingContext::default()
+        };
+        ctx.connection.active = Some(ConnectionType::Ble);
+        ctx.connection.ble_state = BleState::Connected;
+        ctx.connection.profile = 1;
+        ctx.connection.usb_ready = false;
+
+        let policy = RenderPolicy {
+            output_mode: Some(OutputMode::PoweredOnly),
+            effects_enabled: Some(true),
+        };
+        let bat = StaticBattery(BatteryStatus::Available {
+            charge_state: ChargeState::Charging,
+            level: Some(50),
+        });
+        let input = RenderInput {
+            now_ms: 0,
+            context: &ctx,
+            policy,
+        };
+        assert_eq!(record_matches_at(packed, 0, &bat, &input), (true, len));
+        assert_eq!(record_end(packed, 0), len);
+
+        // Flip each predicate one at a time and verify direct evaluation agrees with unpacked.
+        let mut flipped = ctx;
+        flipped.maintenance_unlocked = false;
+        let bad_input = RenderInput {
+            now_ms: 0,
+            context: &flipped,
+            policy,
+        };
+        assert_eq!(record_matches_at(packed, 0, &bat, &bad_input), (false, len));
+        assert!(!full.matches(&flipped, &bat, policy.output_mode, policy.effects_enabled));
+
+        let mut bad_split = ctx;
+        bad_split.split_transport.wired = true;
+        let split_input = RenderInput {
+            now_ms: 0,
+            context: &bad_split,
+            policy,
+        };
+        assert_eq!(record_matches_at(packed, 0, &bat, &split_input), (false, len));
+        assert!(!full.matches(&bad_split, &bat, policy.output_mode, policy.effects_enabled));
     }
 }

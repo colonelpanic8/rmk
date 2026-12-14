@@ -1,7 +1,9 @@
 #[allow(unused_imports)]
 use super::*;
 use crate::lighting::Rgb8;
-use crate::lighting::compositor::{Contribution, LightingSource, RenderInput as SourceRenderInput};
+use crate::lighting::compositor::{
+    Contribution, FrameTarget, LightingSource, RenderError, RenderInput as SourceRenderInput,
+};
 use crate::lighting::context::{LayerState, LightingContext, LightingContextProvider};
 use crate::lighting::effect::{BuiltinEffect, LightingEffect};
 use crate::lighting::source::LayerPolicy;
@@ -305,6 +307,47 @@ impl<const CAP: usize> SceneTable<CAP> {
         chunk
     }
 
+    fn for_each_active_layer<'a>(&'a self, context: &LightingContext, mut visit: impl FnMut(&'a [InternedSceneCell])) {
+        let effective = context.layers.effective;
+        match self.policy {
+            LayerPolicy::EffectiveOnly => {
+                let (start, end) = self.layer_bounds(effective);
+                if start < end {
+                    visit(&self.cells[start..end]);
+                }
+            }
+            LayerPolicy::ActiveStack => {
+                let default = context.layers.default;
+                let (start, end) = self.layer_bounds(default);
+                if start < end {
+                    visit(&self.cells[start..end]);
+                }
+                let mut mask = context.layers.active_bits();
+                if default < LayerState::CAPACITY {
+                    mask &= !(1u64 << default);
+                }
+                if effective < LayerState::CAPACITY {
+                    mask &= !(1u64 << effective);
+                }
+                while mask != 0 {
+                    let layer = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let start = self.layer_offsets[layer] as usize;
+                    let end = self.layer_offsets[layer + 1] as usize;
+                    if start < end {
+                        visit(&self.cells[start..end]);
+                    }
+                }
+                if effective != default {
+                    let (start, end) = self.layer_bounds(effective);
+                    if start < end {
+                        visit(&self.cells[start..end]);
+                    }
+                }
+            }
+        }
+    }
+
     fn layer_bounds(&self, layer: u8) -> (usize, usize) {
         let layer = layer as usize;
         if layer < LayerState::CAPACITY as usize {
@@ -426,5 +469,39 @@ where
                 .effect
                 .sample(input.now_ms),
         )
+    }
+
+    fn validate_slots(&self, frame_len: usize, input: &SourceRenderInput<'_, Context>) -> Result<(), RenderError> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let mut err = Ok(());
+        self.for_each_active_layer(input.context.lighting_context(), |slice| {
+            if err.is_ok() {
+                for held in slice {
+                    if held.slot.index() >= frame_len {
+                        err = Err(RenderError::SlotOutOfRange {
+                            slot: held.slot,
+                            frame_len,
+                        });
+                        return;
+                    }
+                }
+            }
+        });
+        err
+    }
+
+    fn render_into(&mut self, input: &SourceRenderInput<'_, Context>, target: &mut FrameTarget<'_, Rgb8>) {
+        if self.len == 0 {
+            return;
+        }
+        self.for_each_active_layer(input.context.lighting_context(), |slice| {
+            for held in slice {
+                if let Some(effect) = self.pool.get(held.style) {
+                    target.emit(held.slot, Contribution::Opaque(effect.sample(input.now_ms)));
+                }
+            }
+        });
     }
 }
