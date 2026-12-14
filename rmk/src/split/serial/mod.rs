@@ -197,6 +197,59 @@ fn seq_before(a: u8, b: u8) -> bool {
     a != b && (b.wrapping_sub(a) & SEQ_MASK) < 32
 }
 
+/// Outgoing control-lane messages (link/device state).
+///
+/// Stored separately from full [`SplitMessage`] so the control deque does not
+/// pay for the largest bulk variants (e.g. `Application` or `FirmwareChunk`).
+#[derive(Debug, Clone)]
+enum ControlMessage {
+    LedState(bool),
+    ConnectionStatus(rmk_types::connection::ConnectionStatus),
+    Address([u8; 6]),
+    ClearPeer,
+    KeyboardIndicator(u8),
+    Layer(u8),
+    TransportOverride { generation: u8, mode: u8 },
+    TransportOverrideAck(u8),
+}
+
+impl From<ControlMessage> for SplitMessage {
+    fn from(message: ControlMessage) -> Self {
+        match message {
+            ControlMessage::LedState(v) => SplitMessage::LedState(v),
+            ControlMessage::ConnectionStatus(s) => SplitMessage::ConnectionStatus(s),
+            ControlMessage::Address(a) => SplitMessage::Address(a),
+            ControlMessage::ClearPeer => SplitMessage::ClearPeer,
+            ControlMessage::KeyboardIndicator(v) => SplitMessage::KeyboardIndicator(v),
+            ControlMessage::Layer(v) => SplitMessage::Layer(v),
+            ControlMessage::TransportOverride { generation, mode } => {
+                SplitMessage::TransportOverride { generation, mode }
+            }
+            ControlMessage::TransportOverrideAck(v) => SplitMessage::TransportOverrideAck(v),
+        }
+    }
+}
+
+/// Outgoing input-lane messages (latency-sensitive key/pointing/battery events).
+#[derive(Debug, Clone)]
+enum InputMessage {
+    Key(crate::event::KeyboardEvent),
+    Pointing(crate::event::PointingEvent),
+    #[cfg(feature = "_ble")]
+    BatteryStatus(crate::event::BatteryStatusEvent),
+}
+
+impl From<InputMessage> for SplitMessage {
+    fn from(message: InputMessage) -> Self {
+        match message {
+            InputMessage::Key(e) => SplitMessage::Key(e),
+            InputMessage::Pointing(e) => SplitMessage::Pointing(e),
+            #[cfg(feature = "_ble")]
+            InputMessage::BatteryStatus(e) => SplitMessage::BatteryStatus(e),
+        }
+    }
+}
+
 /// Which outgoing lane a message belongs to. Control messages change link or
 /// device state and are few; input events are latency-sensitive; everything
 /// else — including application variants this module never names — is bulk
@@ -233,8 +286,8 @@ struct LinkEndpoint {
     /// How many frames at the head of `unacked` are marked for resend.
     resend: usize,
     exchanges_without_ack: u8,
-    control: Deque<SplitMessage, LANE_CAPACITY>,
-    input: Deque<SplitMessage, LANE_CAPACITY>,
+    control: Deque<ControlMessage, LANE_CAPACITY>,
+    input: Deque<InputMessage, LANE_CAPACITY>,
     bulk: Deque<SplitMessage, LANE_CAPACITY>,
     inbox: Deque<SplitMessage, INBOX_CAPACITY>,
 }
@@ -256,13 +309,45 @@ impl LinkEndpoint {
     }
 
     fn enqueue(&mut self, message: &SplitMessage) -> Result<(), SplitDriverError> {
-        let lane = match lane_of(message) {
-            Lane::Control => &mut self.control,
-            Lane::Input => &mut self.input,
-            Lane::Bulk => &mut self.bulk,
+        let pushed = match message {
+            SplitMessage::Key(e) => self.input.push_back(InputMessage::Key(*e)).is_ok(),
+            SplitMessage::Pointing(e) => self.input.push_back(InputMessage::Pointing(*e)).is_ok(),
+            #[cfg(feature = "_ble")]
+            SplitMessage::BatteryStatus(e) => self.input.push_back(InputMessage::BatteryStatus(*e)).is_ok(),
+            SplitMessage::LedState(v) => self.control.push_back(ControlMessage::LedState(*v)).is_ok(),
+            SplitMessage::ConnectionStatus(s) => {
+                self.control.push_back(ControlMessage::ConnectionStatus(s.clone())).is_ok()
+            }
+            SplitMessage::Address(a) => self.control.push_back(ControlMessage::Address(*a)).is_ok(),
+            SplitMessage::ClearPeer => self.control.push_back(ControlMessage::ClearPeer).is_ok(),
+            SplitMessage::KeyboardIndicator(v) => self.control.push_back(ControlMessage::KeyboardIndicator(*v)).is_ok(),
+            SplitMessage::Layer(v) => self.control.push_back(ControlMessage::Layer(*v)).is_ok(),
+            SplitMessage::TransportOverride { generation, mode } => self
+                .control
+                .push_back(ControlMessage::TransportOverride {
+                    generation: *generation,
+                    mode: *mode,
+                })
+                .is_ok(),
+            SplitMessage::TransportOverrideAck(v) => {
+                self.control.push_back(ControlMessage::TransportOverrideAck(*v)).is_ok()
+            }
+            other => self.bulk.push_back(other.clone()).is_ok(),
         };
-        lane.push_back(message.clone())
-            .map_err(|_| SplitDriverError::SerialError)
+        if pushed {
+            Ok(())
+        } else {
+            Err(SplitDriverError::SerialError)
+        }
+    }
+
+    fn unacked_at(&self, index: usize) -> &(u8, SplitMessage) {
+        let (head, tail) = self.unacked.as_slices();
+        if index < head.len() {
+            &head[index]
+        } else {
+            &tail[index - head.len()]
+        }
     }
 
     /// Apply the peer's header: pop everything it acknowledges and adopt its
@@ -301,28 +386,30 @@ impl LinkEndpoint {
         (INBOX_CAPACITY - self.inbox.len()) as u8
     }
 
-    /// Sequenced frames to transmit this exchange: retransmissions first,
-    /// then fresh traffic while the window and the peer's credit allow.
-    fn fill_burst(&mut self, out: &mut Deque<(u8, SplitMessage), FRAMES_PER_EXCHANGE>) {
+    /// Indices into [`Self::unacked`] for the sequenced frames to transmit this
+    /// exchange: retransmissions first, then fresh traffic while the window and
+    /// the peer's credit allow.
+    fn fill_burst(&mut self) -> heapless::Vec<u8, FRAMES_PER_EXCHANGE> {
+        let mut out = heapless::Vec::new();
         if !self.unacked.is_empty() && self.exchanges_without_ack >= RETRANSMIT_AFTER_EXCHANGES {
             self.resend = self.unacked.len();
             self.exchanges_without_ack = 0;
             counters::bump(&counters::RETRANSMITS);
         }
         let mut resend_left = self.resend;
-        for (seq, message) in self.unacked.iter() {
+        for idx in 0..self.unacked.len() {
             if resend_left == 0 || out.is_full() {
                 break;
             }
-            let _ = out.push_back((*seq, message.clone()));
+            let _ = out.push(idx as u8);
             resend_left -= 1;
         }
         self.resend = resend_left;
         while !out.is_full() && !self.unacked.is_full() {
-            let next = if let Some(m) = self.control.pop_front() {
-                m
+            let next: SplitMessage = if let Some(m) = self.control.pop_front() {
+                m.into()
             } else if let Some(m) = self.input.pop_front() {
-                m
+                m.into()
             } else if self.peer_credit > 0 {
                 match self.bulk.pop_front() {
                     Some(m) => {
@@ -336,12 +423,14 @@ impl LinkEndpoint {
             };
             let seq = self.next_seq;
             self.next_seq = (self.next_seq + 1) & SEQ_MASK;
-            let _ = self.unacked.push_back((seq, next.clone()));
-            let _ = out.push_back((seq, next));
+            let idx = self.unacked.len() as u8;
+            let _ = self.unacked.push_back((seq, next));
+            let _ = out.push(idx);
         }
         if !self.unacked.is_empty() {
             self.exchanges_without_ack = self.exchanges_without_ack.saturating_add(1);
         }
+        out
     }
 
     /// Zero the sequence state for a fresh session. Unacknowledged frames
@@ -463,6 +552,36 @@ impl<S: Read> SerialSplitDriver<S> {
     }
 }
 
+/// Serialize, CRC-32, COBS-encode, and sentinel-terminate one frame into `frame`.
+///
+/// Not inlined so `raw` stays out of `write_frame`'s async state machine across
+/// `serial.write().await`.
+#[inline(never)]
+fn encode_frame(
+    ctrl: u8,
+    ack: u8,
+    credit: u8,
+    message: &SplitMessage,
+    frame: &mut [u8; SPLIT_MESSAGE_MAX_SIZE],
+) -> Result<usize, SplitDriverError> {
+    let mut raw = [0_u8; SPLIT_MESSAGE_MAX_SIZE];
+    raw[0] = ctrl;
+    raw[1] = ack;
+    raw[2] = credit;
+    let payload_len = LINK_HEADER
+        + postcard::to_slice(message, &mut raw[LINK_HEADER..])
+            .map_err(|e| {
+                error!("Postcard serialize split message error: {}", e);
+                SplitDriverError::SerializeError
+            })?
+            .len();
+    let crc = crate::crc32::crc32(&raw[..payload_len]);
+    raw[payload_len..payload_len + 4].copy_from_slice(&crc.to_le_bytes());
+    let encoded_len = cobs::encode(&raw[..payload_len + 4], frame);
+    frame[encoded_len] = SENTINEL;
+    Ok(encoded_len + 1)
+}
+
 impl<S: Write> SerialSplitDriver<S> {
     /// Write one framed message with a link header.
     async fn write_frame(
@@ -472,23 +591,9 @@ impl<S: Write> SerialSplitDriver<S> {
         credit: u8,
         message: &SplitMessage,
     ) -> Result<usize, SplitDriverError> {
-        let mut raw = [0_u8; SPLIT_MESSAGE_MAX_SIZE];
         let mut frame = [0_u8; SPLIT_MESSAGE_MAX_SIZE];
-        raw[0] = ctrl;
-        raw[1] = ack;
-        raw[2] = credit;
-        let payload_len = LINK_HEADER
-            + postcard::to_slice(message, &mut raw[LINK_HEADER..])
-                .map_err(|e| {
-                    error!("Postcard serialize split message error: {}", e);
-                    SplitDriverError::SerializeError
-                })?
-                .len();
-        let crc = crate::crc32::crc32(&raw[..payload_len]);
-        raw[payload_len..payload_len + 4].copy_from_slice(&crc.to_le_bytes());
-        let encoded_len = cobs::encode(&raw[..payload_len + 4], &mut frame);
-        frame[encoded_len] = SENTINEL;
-        let bytes = &frame[..encoded_len + 1];
+        let len = encode_frame(ctrl, ack, credit, message, &mut frame)?;
+        let bytes = &frame[..len];
         counters::bump(&counters::TX_FRAMES);
 
         let mut remaining_bytes = bytes.len();
@@ -701,18 +806,20 @@ impl<S: Read + Write> HalfDuplexCentralDriver<S> {
     /// session is lost; the exchanges after that renegotiate it.
     async fn exchange(&mut self) -> Result<bool, SplitDriverError> {
         self.listen_reply().await?;
-        let mut burst: Deque<(u8, SplitMessage), FRAMES_PER_EXCHANGE> = Deque::new();
-        if !self.session_fresh {
-            self.link.fill_burst(&mut burst);
-        }
+        let burst = if !self.session_fresh {
+            self.link.fill_burst()
+        } else {
+            heapless::Vec::new()
+        };
         let oldest_unacked = self.link.unacked.front().map(|(seq, _)| *seq);
         // Set BEFORE the writes: if this future is dropped mid-send the
         // poll may still reach the wire, and the next transmission must not
         // drive over the reply it provokes.
         self.reply_pending = true;
-        while let Some((seq, message)) = burst.pop_front() {
+        for idx in burst {
+            let (seq, message) = self.link.unacked_at(idx as usize);
             self.serial
-                .write_frame(SEQ_FLAG | seq, self.link.expected, self.link.credit(), &message)
+                .write_frame(SEQ_FLAG | *seq, self.link.expected, self.link.credit(), message)
                 .await?;
         }
         let (ctrl, ack) = if self.session_fresh {
@@ -920,11 +1027,11 @@ impl<S: Read + Write> HalfDuplexPeripheralDriver<S> {
         if self.reply_gap.as_ticks() != 0 {
             Timer::after(self.reply_gap).await;
         }
-        let mut burst: Deque<(u8, SplitMessage), FRAMES_PER_EXCHANGE> = Deque::new();
-        self.link.fill_burst(&mut burst);
-        while let Some((seq, reply)) = burst.pop_front() {
+        let burst = self.link.fill_burst();
+        for idx in burst {
+            let (seq, reply) = self.link.unacked_at(idx as usize);
             self.serial
-                .write_frame(SEQ_FLAG | seq, self.link.expected, self.link.credit(), &reply)
+                .write_frame(SEQ_FLAG | *seq, self.link.expected, self.link.credit(), reply)
                 .await?;
         }
         // The terminator that tells the central the bus is free.
@@ -1620,7 +1727,7 @@ mod tests {
     fn session_start_drops_the_previous_sessions_queues() {
         let key = SplitMessage::Key(crate::event::KeyboardEvent::key(0, 0, true));
         let mut driver = central(FakeSerial::new([]));
-        driver.link.control.push_back(SplitMessage::LedState(true)).unwrap();
+        driver.link.control.push_back(ControlMessage::LedState(true)).unwrap();
         driver.link.bulk.push_back(SplitMessage::HalfDuplexIdle).unwrap();
         driver.link.inbox.push_back(key.clone()).unwrap();
         driver.link.unacked.push_back((0, key)).unwrap();
