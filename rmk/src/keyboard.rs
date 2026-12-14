@@ -985,12 +985,18 @@ impl<'a> Keyboard<'a> {
     // (explicit modifier suppressing effect will be stopped only AFTER the release hid report is sent)
     // Returns whether the resolved modifiers changed
     fn try_finish_forks(&mut self, event: KeyboardEvent) -> bool {
+        if event.pressed
+            || !self
+                .fork_states
+                .iter()
+                .any(|fork_state| fork_state.is_some_and(|active| active.source == event.source))
+        {
+            return false;
+        }
         let modifiers_before = self.resolve_modifiers(false);
-        if !event.pressed {
-            for fork_state in self.fork_states.iter_mut() {
-                if fork_state.is_some_and(|active| active.source == event.source) {
-                    *fork_state = None;
-                }
+        for fork_state in self.fork_states.iter_mut() {
+            if fork_state.is_some_and(|active| active.source == event.source) {
+                *fork_state = None;
             }
         }
         self.resolve_modifiers(false) != modifiers_before
@@ -1067,6 +1073,9 @@ impl<'a> Keyboard<'a> {
     /// Handle combos before the key is processed, returns `true` if the key
     /// should still be processed as a normal key.
     async fn process_combo(&mut self, key_action: &KeyAction, event: KeyboardEvent, event_time: Instant) -> bool {
+        if self.keymap.with_combos(|combos| combos.iter().all(Option::is_none)) {
+            return true;
+        }
         let current_layer = self.keymap.get_activated_layer();
 
         // First, when releasing a key, check whether there's untriggered combo, if so, triggerer it first
@@ -1102,7 +1111,7 @@ impl<'a> Keyboard<'a> {
                 .combo_prior_idle_time()
                 .is_some_and(|idle_time| self.last_press_time.elapsed() < idle_time);
 
-        let max_size_of_updated_combo = if skip_combo {
+        let max_size_of_updated_combo = if !event.pressed || skip_combo {
             None
         } else {
             self.keymap.with_combos_mut(|combos| {
