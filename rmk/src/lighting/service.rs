@@ -318,6 +318,11 @@ where
         self
     }
 
+    /// In-place equivalent of [`Self::with_present_interval`].
+    pub fn set_present_interval(&mut self, interval_ms: NonZeroU32) {
+        self.present_interval_ms = Some(interval_ms);
+    }
+
     pub const fn desired_power(&self) -> PowerState {
         self.desired_power
     }

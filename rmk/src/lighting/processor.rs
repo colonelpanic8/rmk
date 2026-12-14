@@ -169,6 +169,11 @@ where
         self
     }
 
+    /// In-place equivalent of [`Self::with_engine_retry`].
+    pub fn set_engine_retry(&mut self, delay: NonZeroU32) {
+        self.engine_retry = delay;
+    }
+
     pub const fn service(&self) -> &LightingService<P, E> {
         &self.service
     }

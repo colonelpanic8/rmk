@@ -796,6 +796,29 @@ impl<E: Copy + Default, const CAP: usize> TtlOverlay<E, CAP> {
         }
     }
 
+    pub(crate) unsafe fn init_empty_in_place(dst: *mut Self) {
+        let _exhaustive = |this: &Self| {
+            let Self {
+                expires_ms: _,
+                effects: _,
+                slots: _,
+                flags: _,
+            } = this;
+        };
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).expires_ms).write_bytes(0, 1);
+            let effects = core::ptr::addr_of_mut!((*dst).effects) as *mut E;
+            for index in 0..CAP {
+                effects.add(index).write(E::default());
+            }
+            let slots = core::ptr::addr_of_mut!((*dst).slots) as *mut LedSlot;
+            for index in 0..CAP {
+                slots.add(index).write(LedSlot(0));
+            }
+            core::ptr::addr_of_mut!((*dst).flags).write_bytes(0, 1);
+        }
+    }
+
     fn is_active(&self, index: usize) -> bool {
         self.flags[index] & OVERLAY_ACTIVE != 0
     }
@@ -825,6 +848,10 @@ impl<E: Copy + Default, const CAP: usize> TtlOverlay<E, CAP> {
                 self.flags[index] = OVERLAY_ACTIVE;
             }
         }
+    }
+
+    pub(crate) fn write_entry(&mut self, index: usize, update: OverlayUpdate<E>) {
+        self.write(index, update);
     }
 
     pub fn set(&mut self, now_ms: u64, update: OverlayUpdate<E>) -> Result<(), OverlayError> {

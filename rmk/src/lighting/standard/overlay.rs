@@ -37,6 +37,23 @@ impl<const CAP: usize> OverlayBatch<CAP> {
         }
     }
 
+    pub(super) unsafe fn init_empty_in_place(dst: *mut Self) {
+        let _exhaustive = |this: &Self| {
+            let Self { cells: _, len: _ } = this;
+        };
+        unsafe {
+            let cells = core::ptr::addr_of_mut!((*dst).cells) as *mut OverlayCell;
+            for index in 0..CAP {
+                cells.add(index).write(EMPTY_OVERLAY_CELL);
+            }
+            core::ptr::addr_of_mut!((*dst).len).write(0);
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.len = 0;
+    }
+
     pub fn push(&mut self, cell: OverlayCell) -> Result<(), OverlayError> {
         if self.len == CAP {
             return Err(OverlayError::TooManyEntries {

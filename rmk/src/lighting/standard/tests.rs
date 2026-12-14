@@ -3052,3 +3052,75 @@ fn scene_replacement_keeps_the_layer_policy() {
     assert_eq!(state.scene_policy, LayerPolicy::EffectiveOnly);
     assert!(engine.scenes().iter().eq([scene_cell(0, 1, GREEN)]));
 }
+
+#[test]
+fn replica_slot_in_place_helpers_roll_back_and_clear_on_error() {
+    let slot = StandardReplicaSlot::<2, 2, 2>::new();
+    assert_eq!(slot.try_take_with::<(), ()>(|_| Ok(())), Ok(None));
+
+    // A failing put leaves the slot empty so a subsequent put succeeds.
+    assert_eq!(
+        slot.try_put_with(|state| {
+            state.revision = 99;
+            Err(StandardError::DeadlineOverflow)
+        }),
+        Err(StandardError::DeadlineOverflow)
+    );
+    assert_eq!(slot.take(), Err(ReplicaSlotError::Empty));
+
+    slot.try_put_with(|state| {
+        state.revision = 7;
+        Ok::<(), StandardError>(())
+    })
+    .unwrap();
+    assert_eq!(
+        slot.try_put_with(|_| Ok::<(), StandardError>(())),
+        Err(StandardError::ReplicaSlot(ReplicaSlotError::Busy))
+    );
+
+    // A failing take still clears the slot, matching `take()`.
+    assert_eq!(
+        slot.try_take_with::<(), _>(|state| {
+            assert_eq!(state.revision, 7);
+            Err(StandardError::ExtensionUnsupported)
+        }),
+        Err(StandardError::ExtensionUnsupported)
+    );
+    assert_eq!(slot.take(), Err(ReplicaSlotError::Empty));
+}
+
+#[test]
+fn engine_init_in_place_and_setters_match_builders() {
+    let controls = LightingControls {
+        initial_output_mode: OutputMode::PoweredOnly,
+        wake_layers: 0b100,
+        ..LightingControls::default()
+    };
+    let mut uninit = core::mem::MaybeUninit::<Engine>::uninit();
+    let in_place = StandardLightingEngine::init_in_place(
+        &mut uninit,
+        BackgroundState::default(),
+        LayerScenes {
+            scenes: &[],
+            policy: LayerPolicy::ActiveStack,
+        },
+        EmptySource,
+        EmptySource,
+    );
+    in_place.set_controls(controls);
+    in_place.set_battery_status_provider(&NO_BATTERY_STATUS);
+
+    let built: Engine = StandardLightingEngine::new(
+        BackgroundState::default(),
+        LayerScenes {
+            scenes: &[],
+            policy: LayerPolicy::ActiveStack,
+        },
+        EmptySource,
+        EmptySource,
+    )
+    .with_controls(controls)
+    .with_battery_status_provider(&NO_BATTERY_STATUS);
+
+    assert_eq!(in_place.state(), built.state());
+}

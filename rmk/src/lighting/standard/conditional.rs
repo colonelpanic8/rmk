@@ -105,6 +105,35 @@ impl<const CAP: usize> RuntimeConditionalSceneTable<CAP> {
         }
     }
 
+    pub(super) unsafe fn init_empty_in_place(dst: *mut Self) {
+        const { core::assert!(CAP * CONDITIONAL_RULE_BYTES <= u16::MAX as usize) };
+        let _exhaustive = |this: &Self| {
+            let Self {
+                bytes: _,
+                used: _,
+                last: _,
+                len: _,
+                pool: _,
+            } = this;
+        };
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).bytes).write_bytes(0, 1);
+            core::ptr::addr_of_mut!((*dst).used).write(0);
+            core::ptr::addr_of_mut!((*dst).last).write(0);
+            core::ptr::addr_of_mut!((*dst).len).write(0);
+            StylePool::init_empty_in_place(core::ptr::addr_of_mut!((*dst).pool));
+        }
+    }
+
+    pub(super) fn copy_from(&mut self, other: &Self) {
+        let used = other.used as usize;
+        self.bytes.as_flattened_mut()[..used].copy_from_slice(&other.bytes.as_flattened()[..used]);
+        self.used = other.used;
+        self.last = other.last;
+        self.len = other.len;
+        self.pool.copy_from(&other.pool);
+    }
+
     pub const fn len(&self) -> usize {
         self.len as usize
     }

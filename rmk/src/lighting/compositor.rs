@@ -268,6 +268,22 @@ impl<C: Copy + Eq, const N: usize> Compositor<C, N> {
         }
     }
 
+    pub(crate) unsafe fn init_in_place(dst: *mut Self, fill: C) {
+        let _exhaustive = |this: &Self| {
+            let Self {
+                committed: LogicalFrame { pixels: _ },
+                has_committed: _,
+            } = this;
+        };
+        unsafe {
+            let pixels = core::ptr::addr_of_mut!((*dst).committed.pixels) as *mut C;
+            for index in 0..N {
+                pixels.add(index).write(fill);
+            }
+            core::ptr::addr_of_mut!((*dst).has_committed).write(false);
+        }
+    }
+
     pub fn begin<'a, 'context, Context>(
         &'a self,
         now_ms: u64,

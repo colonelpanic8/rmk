@@ -140,6 +140,24 @@ impl StylePool {
         self.used = 0;
     }
 
+    pub(super) unsafe fn init_empty_in_place(dst: *mut Self) {
+        let _exhaustive = |this: &Self| {
+            let Self { styles: _, used: _ } = this;
+        };
+        unsafe {
+            let styles = core::ptr::addr_of_mut!((*dst).styles) as *mut BuiltinEffect;
+            for index in 0..SCENE_STYLE_CAP {
+                styles.add(index).write(BuiltinEffect::Solid { color: Rgb8::BLACK });
+            }
+            core::ptr::addr_of_mut!((*dst).used).write(0);
+        }
+    }
+
+    pub(super) fn copy_from(&mut self, other: &Self) {
+        self.styles.copy_from_slice(&other.styles);
+        self.used = other.used;
+    }
+
     fn find(&self, effect: BuiltinEffect) -> Option<u8> {
         (0..SCENE_STYLE_CAP)
             .find(|&index| self.holds(index) && self.styles[index] == effect)
@@ -186,6 +204,33 @@ impl<const CAP: usize> SceneTable<CAP> {
             pool: StylePool::new(),
             policy: LayerPolicy::ActiveStack,
         }
+    }
+
+    pub(super) unsafe fn init_empty_in_place(dst: *mut Self) {
+        let _exhaustive = |this: &Self| {
+            let Self {
+                cells: _,
+                len: _,
+                pool: _,
+                policy: _,
+            } = this;
+        };
+        unsafe {
+            let cells = core::ptr::addr_of_mut!((*dst).cells) as *mut InternedSceneCell;
+            for index in 0..CAP {
+                cells.add(index).write(EMPTY_INTERNED_CELL);
+            }
+            core::ptr::addr_of_mut!((*dst).len).write(0);
+            StylePool::init_empty_in_place(core::ptr::addr_of_mut!((*dst).pool));
+            core::ptr::addr_of_mut!((*dst).policy).write(LayerPolicy::ActiveStack);
+        }
+    }
+
+    pub(super) fn copy_from(&mut self, other: &Self) {
+        self.cells[..other.len].copy_from_slice(&other.cells[..other.len]);
+        self.len = other.len;
+        self.pool.copy_from(&other.pool);
+        self.policy = other.policy;
     }
 
     pub const fn len(&self) -> usize {

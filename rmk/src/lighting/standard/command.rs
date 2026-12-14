@@ -1,5 +1,6 @@
 use core::cell::RefCell;
 use core::fmt;
+use core::mem::MaybeUninit;
 
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 
@@ -46,6 +47,27 @@ impl<const CAP: usize> SceneReplace<CAP> {
             last_activity_ms: 0,
         }
     }
+
+    pub(super) unsafe fn init_empty_in_place(dst: *mut Self) {
+        let _exhaustive = |this: &Self| {
+            let Self {
+                open: _,
+                id: _,
+                expected_revision: _,
+                expected_count: _,
+                table: _,
+                last_activity_ms: _,
+            } = this;
+        };
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).open).write(false);
+            core::ptr::addr_of_mut!((*dst).id).write(0);
+            core::ptr::addr_of_mut!((*dst).expected_revision).write(0);
+            core::ptr::addr_of_mut!((*dst).expected_count).write(0);
+            SceneTable::init_empty_in_place(core::ptr::addr_of_mut!((*dst).table));
+            core::ptr::addr_of_mut!((*dst).last_activity_ms).write(0);
+        }
+    }
 }
 
 /// [`SceneReplace`] for the runtime conditional rules.
@@ -67,6 +89,27 @@ impl<const CAP: usize> RuntimeConditionalSceneReplace<CAP> {
             expected_count: 0,
             table: RuntimeConditionalSceneTable::new(),
             last_activity_ms: 0,
+        }
+    }
+
+    pub(super) unsafe fn init_empty_in_place(dst: *mut Self) {
+        let _exhaustive = |this: &Self| {
+            let Self {
+                open: _,
+                id: _,
+                expected_revision: _,
+                expected_count: _,
+                table: _,
+                last_activity_ms: _,
+            } = this;
+        };
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).open).write(false);
+            core::ptr::addr_of_mut!((*dst).id).write(0);
+            core::ptr::addr_of_mut!((*dst).expected_revision).write(0);
+            core::ptr::addr_of_mut!((*dst).expected_count).write(0);
+            RuntimeConditionalSceneTable::init_empty_in_place(core::ptr::addr_of_mut!((*dst).table));
+            core::ptr::addr_of_mut!((*dst).last_activity_ms).write(0);
         }
     }
 }
@@ -502,10 +545,59 @@ pub struct StandardReplicaState<const OVERLAY_CAP: usize, const SCENE_CAP: usize
     pub extension_overlay_params: Option<ExtensionReplicaParams>,
 }
 
+impl<const OVERLAY_CAP: usize, const SCENE_CAP: usize, const RULE_CAP: usize>
+    StandardReplicaState<OVERLAY_CAP, SCENE_CAP, RULE_CAP>
+{
+    unsafe fn init_empty_in_place(dst: *mut Self) {
+        let _exhaustive = |this: &Self| {
+            let Self {
+                revision: _,
+                mutable: _,
+                output_mode: _,
+                overlay: _,
+                scenes: _,
+                runtime_conditional_scenes: _,
+                context: _,
+                sample_time_ms: _,
+                extension: _,
+                extension_layers: _,
+                extension_params: _,
+                extension_overlay_params: _,
+            } = this;
+        };
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).revision).write(0);
+            core::ptr::addr_of_mut!((*dst).mutable).write(StandardMutableState {
+                output_enabled: true,
+                output_brightness: u8::MAX,
+                background: BackgroundState::default(),
+            });
+            core::ptr::addr_of_mut!((*dst).output_mode).write(OutputMode::AlwaysOn);
+            OverlayBatch::init_empty_in_place(core::ptr::addr_of_mut!((*dst).overlay));
+            SceneTable::init_empty_in_place(core::ptr::addr_of_mut!((*dst).scenes));
+            RuntimeConditionalSceneTable::init_empty_in_place(core::ptr::addr_of_mut!(
+                (*dst).runtime_conditional_scenes
+            ));
+            core::ptr::addr_of_mut!((*dst).context).write(LightingContext::default());
+            core::ptr::addr_of_mut!((*dst).sample_time_ms).write(0);
+            core::ptr::addr_of_mut!((*dst).extension).write(None);
+            core::ptr::addr_of_mut!((*dst).extension_layers).write(None);
+            core::ptr::addr_of_mut!((*dst).extension_params).write(None);
+            core::ptr::addr_of_mut!((*dst).extension_overlay_params).write(None);
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ReplicaSlotError {
     Busy,
     Empty,
+}
+
+struct ReplicaSlotStorage<const OVERLAY_CAP: usize, const SCENE_CAP: usize, const RULE_CAP: usize> {
+    occupied: bool,
+    initialized: bool,
+    state: MaybeUninit<StandardReplicaState<OVERLAY_CAP, SCENE_CAP, RULE_CAP>>,
 }
 
 /// One statically allocated hand-off slot for a replica snapshot.
@@ -514,8 +606,8 @@ pub enum ReplicaSlotError {
 /// [`StandardCommand`] prevents command-channel capacity from multiplying its
 /// RAM cost on small MCUs.
 pub struct StandardReplicaSlot<const OVERLAY_CAP: usize, const SCENE_CAP: usize = 0, const RULE_CAP: usize = 0> {
-    // An empty Vec has no payload niche tag, allowing static storage in BSS.
-    value: BlockingMutex<RawMutex, RefCell<heapless::Vec<StandardReplicaState<OVERLAY_CAP, SCENE_CAP, RULE_CAP>, 1>>>,
+    // Uninitialized payload storage stays in BSS with no flash initializer.
+    value: BlockingMutex<RawMutex, RefCell<ReplicaSlotStorage<OVERLAY_CAP, SCENE_CAP, RULE_CAP>>>,
 }
 
 impl<const OVERLAY_CAP: usize, const SCENE_CAP: usize, const RULE_CAP: usize>
@@ -523,18 +615,95 @@ impl<const OVERLAY_CAP: usize, const SCENE_CAP: usize, const RULE_CAP: usize>
 {
     pub const fn new() -> Self {
         Self {
-            value: BlockingMutex::new(RefCell::new(heapless::Vec::new())),
+            value: BlockingMutex::new(RefCell::new(ReplicaSlotStorage {
+                occupied: false,
+                initialized: false,
+                state: MaybeUninit::uninit(),
+            })),
         }
     }
 
     pub fn put(&self, state: StandardReplicaState<OVERLAY_CAP, SCENE_CAP, RULE_CAP>) -> Result<(), ReplicaSlotError> {
-        self.value
-            .lock(|value| value.borrow_mut().push(state).map_err(|_| ReplicaSlotError::Busy))
+        self.value.lock(|value| {
+            let storage = &mut *value.borrow_mut();
+            if storage.occupied {
+                return Err(ReplicaSlotError::Busy);
+            }
+            storage.state.write(state);
+            storage.initialized = true;
+            storage.occupied = true;
+            Ok(())
+        })
     }
 
     pub fn take(&self) -> Result<StandardReplicaState<OVERLAY_CAP, SCENE_CAP, RULE_CAP>, ReplicaSlotError> {
-        self.value
-            .lock(|value| value.borrow_mut().pop().ok_or(ReplicaSlotError::Empty))
+        self.value.lock(|value| {
+            let storage = &mut *value.borrow_mut();
+            if !storage.occupied {
+                return Err(ReplicaSlotError::Empty);
+            }
+            storage.occupied = false;
+            // Safety: `occupied == true` guarantees `storage.state` was initialized,
+            // and `StandardReplicaState` is `Copy`.
+            Ok(unsafe { storage.state.assume_init_read() })
+        })
+    }
+
+    /// Initialize and populate the slot directly in static storage without
+    /// staging a multi-KB `StandardReplicaState` on the stack. Rolls back to
+    /// empty if `f` returns `Err`.
+    pub(crate) fn try_put_with<E: From<ReplicaSlotError>>(
+        &self,
+        f: impl FnOnce(&mut StandardReplicaState<OVERLAY_CAP, SCENE_CAP, RULE_CAP>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.value.lock(|value| {
+            let storage = &mut *value.borrow_mut();
+            if storage.occupied {
+                return Err(ReplicaSlotError::Busy.into());
+            }
+            if !storage.initialized {
+                // Safety: `storage.state` points to writable storage for `StandardReplicaState`.
+                unsafe { StandardReplicaState::init_empty_in_place(storage.state.as_mut_ptr()) };
+                storage.initialized = true;
+            }
+            // Safety: `storage.initialized` is true so `storage.state` is fully initialized.
+            let state = unsafe { storage.state.assume_init_mut() };
+            match f(state) {
+                Ok(()) => {
+                    storage.occupied = true;
+                    Ok(())
+                }
+                Err(error) => {
+                    storage.occupied = false;
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    /// Borrow the stored snapshot directly from static storage and clear the
+    /// slot before returning, matching [`Self::take`] semantics even on `Err`.
+    pub(crate) fn try_take_with<R, E>(
+        &self,
+        f: impl FnOnce(&StandardReplicaState<OVERLAY_CAP, SCENE_CAP, RULE_CAP>) -> Result<R, E>,
+    ) -> Result<Option<R>, E> {
+        struct ClearOnDrop<'a>(&'a mut bool);
+        impl Drop for ClearOnDrop<'_> {
+            fn drop(&mut self) {
+                *self.0 = false;
+            }
+        }
+
+        self.value.lock(|value| {
+            let storage = &mut *value.borrow_mut();
+            if !storage.occupied {
+                return Ok(None);
+            }
+            let _clear = ClearOnDrop(&mut storage.occupied);
+            // Safety: `occupied == true` guarantees `storage.state` is initialized.
+            let state = unsafe { storage.state.assume_init_ref() };
+            f(state).map(Some)
+        })
     }
 }
 
