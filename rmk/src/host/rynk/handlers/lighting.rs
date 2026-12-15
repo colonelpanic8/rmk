@@ -73,13 +73,13 @@ use super::super::{RynkService, RynkSession};
 use super::Handle;
 use crate::lighting::OutputCoverage;
 
-fn controller<'a>(service: &RynkService<'a>) -> LightingResult<RynkLightingController<'a>> {
-    service.lighting.ok_or(LightingError::Unsupported)
+fn controller<'s, 'a>(service: &'s RynkService<'a>) -> LightingResult<&'s RynkLightingController<'a>> {
+    service.lighting.as_ref().ok_or(LightingError::Unsupported)
 }
 
 /// Scene endpoints require a board that wired a runtime scene table; a
 /// controller advertising `scene_capacity == 0` has none.
-fn scene_controller<'a>(service: &RynkService<'a>) -> LightingResult<RynkLightingController<'a>> {
+fn scene_controller<'s, 'a>(service: &'s RynkService<'a>) -> LightingResult<&'s RynkLightingController<'a>> {
     let controller = controller(service)?;
     if controller.scene_capacity == 0 {
         return Err(LightingError::Unsupported);
@@ -89,7 +89,7 @@ fn scene_controller<'a>(service: &RynkService<'a>) -> LightingResult<RynkLightin
 
 /// Extension endpoints require a board that advertised a host-selectable
 /// extension source via `with_extension_effects`.
-fn extension_controller<'a>(service: &RynkService<'a>) -> LightingResult<RynkLightingController<'a>> {
+fn extension_controller<'s, 'a>(service: &'s RynkService<'a>) -> LightingResult<&'s RynkLightingController<'a>> {
     let controller = controller(service)?;
     if !controller.extension_effects {
         return Err(LightingError::Unsupported);
@@ -97,7 +97,7 @@ fn extension_controller<'a>(service: &RynkService<'a>) -> LightingResult<RynkLig
     Ok(controller)
 }
 
-fn extension_layer_controller<'a>(service: &RynkService<'a>) -> LightingResult<RynkLightingController<'a>> {
+fn extension_layer_controller<'s, 'a>(service: &'s RynkService<'a>) -> LightingResult<&'s RynkLightingController<'a>> {
     let controller = extension_controller(service)?;
     if !controller.extension_layering {
         return Err(LightingError::Unsupported);
@@ -105,7 +105,9 @@ fn extension_layer_controller<'a>(service: &RynkService<'a>) -> LightingResult<R
     Ok(controller)
 }
 
-fn runtime_conditional_scene_controller<'a>(service: &RynkService<'a>) -> LightingResult<RynkLightingController<'a>> {
+fn runtime_conditional_scene_controller<'s, 'a>(
+    service: &'s RynkService<'a>,
+) -> LightingResult<&'s RynkLightingController<'a>> {
     let controller = controller(service)?;
     if controller.runtime_conditional_scene_capacity == 0 {
         return Err(LightingError::Unsupported);
@@ -1166,7 +1168,7 @@ impl Handle<GetLightingFrame> for RynkService<'_> {
 }
 
 async fn frame_page(
-    controller: RynkLightingController<'_>,
+    controller: &RynkLightingController<'_>,
     req: LightingFrameRequest,
 ) -> LightingResult<LightingFramePage> {
     let (page, age_ms) = controller
@@ -1201,7 +1203,7 @@ impl Handle<GetLightingReplicaStatus> for RynkService<'_> {
     }
 }
 
-async fn replica_status(controller: RynkLightingController<'_>) -> LightingResult<LightingReplicaStatus> {
+async fn replica_status(controller: &RynkLightingController<'_>) -> LightingResult<LightingReplicaStatus> {
     // `ReadOutputMode` is the mailbox's full `StandardState` readback; the
     // name records its first caller, not its contents.
     let state = match controller.request(RynkLightingCommand::ReadOutputMode).await? {
@@ -1322,7 +1324,7 @@ impl Handle<GetLightingRoutes> for RynkService<'_> {
     }
 }
 
-fn capabilities(binding: RynkLightingController<'_>) -> LightingCapabilities {
+fn capabilities(binding: &RynkLightingController<'_>) -> LightingCapabilities {
     let descriptor = binding.descriptor;
     let topology = descriptor.topology;
     let routing = descriptor.routing;
@@ -1393,7 +1395,7 @@ fn count(len: usize) -> u16 {
     len.min(u16::MAX as usize) as u16
 }
 
-fn check_topology_revision(binding: RynkLightingController<'_>, expected: u32) -> LightingResult<()> {
+fn check_topology_revision(binding: &RynkLightingController<'_>, expected: u32) -> LightingResult<()> {
     let current = binding.descriptor.topology_revision;
     if expected == current {
         Ok(())
@@ -1422,7 +1424,7 @@ fn point(point: crate::physical_layout::Point3) -> LightingPoint3 {
     }
 }
 
-fn keys_page(binding: RynkLightingController<'_>, req: LightingPageRequest) -> LightingResult<LightingKeysPage> {
+fn keys_page(binding: &RynkLightingController<'_>, req: LightingPageRequest) -> LightingResult<LightingKeysPage> {
     check_topology_revision(binding, req.topology_revision)?;
     let values = binding.descriptor.topology.keys;
     let mut items = Vec::new();
@@ -1437,7 +1439,7 @@ fn keys_page(binding: RynkLightingController<'_>, req: LightingPageRequest) -> L
 }
 
 fn physical_keys_page(
-    binding: RynkLightingController<'_>,
+    binding: &RynkLightingController<'_>,
     req: LightingPageRequest,
 ) -> LightingResult<LightingPhysicalKeysPage> {
     check_topology_revision(binding, req.topology_revision)?;
@@ -1463,7 +1465,7 @@ fn physical_keys_page(
     })
 }
 
-fn leds_page(binding: RynkLightingController<'_>, req: LightingPageRequest) -> LightingResult<LightingLedsPage> {
+fn leds_page(binding: &RynkLightingController<'_>, req: LightingPageRequest) -> LightingResult<LightingLedsPage> {
     check_topology_revision(binding, req.topology_revision)?;
     let values = binding.descriptor.topology.leds;
     let mut items = Vec::new();
@@ -1485,7 +1487,7 @@ fn leds_page(binding: RynkLightingController<'_>, req: LightingPageRequest) -> L
     })
 }
 
-fn zones_page(binding: RynkLightingController<'_>, req: LightingPageRequest) -> LightingResult<LightingZonesPage> {
+fn zones_page(binding: &RynkLightingController<'_>, req: LightingPageRequest) -> LightingResult<LightingZonesPage> {
     check_topology_revision(binding, req.topology_revision)?;
     let values = binding.descriptor.topology.zones;
     let mut items = Vec::new();
@@ -1511,7 +1513,7 @@ fn zones_page(binding: RynkLightingController<'_>, req: LightingPageRequest) -> 
 }
 
 fn zone_memberships_page(
-    binding: RynkLightingController<'_>,
+    binding: &RynkLightingController<'_>,
     req: LightingPageRequest,
 ) -> LightingResult<LightingZoneMembershipsPage> {
     check_topology_revision(binding, req.topology_revision)?;
@@ -1527,7 +1529,7 @@ fn zone_memberships_page(
     })
 }
 
-fn outputs_page(binding: RynkLightingController<'_>, req: LightingPageRequest) -> LightingResult<LightingOutputsPage> {
+fn outputs_page(binding: &RynkLightingController<'_>, req: LightingPageRequest) -> LightingResult<LightingOutputsPage> {
     check_topology_revision(binding, req.topology_revision)?;
     let values = binding.descriptor.routing.outputs;
     let mut items = Vec::new();
@@ -1552,7 +1554,7 @@ fn outputs_page(binding: RynkLightingController<'_>, req: LightingPageRequest) -
     })
 }
 
-fn routes_page(binding: RynkLightingController<'_>, req: LightingPageRequest) -> LightingResult<LightingRoutesPage> {
+fn routes_page(binding: &RynkLightingController<'_>, req: LightingPageRequest) -> LightingResult<LightingRoutesPage> {
     check_topology_revision(binding, req.topology_revision)?;
     let descriptor = binding.descriptor;
     let values = descriptor.routing.routes;
@@ -1901,7 +1903,7 @@ mod tests {
     fn legacy_conditional_scene_capabilities_follow_the_cargo_feature() {
         let mailbox = RynkLightingMailbox::new();
         let features = capabilities(
-            RynkLightingController::new(&mailbox, descriptor(), 8).with_runtime_conditional_scene_capacity(4),
+            &RynkLightingController::new(&mailbox, descriptor(), 8).with_runtime_conditional_scene_capacity(4),
         )
         .features;
         let legacy = LightingFeatureFlags::RUNTIME_CONDITIONAL_SCENES
@@ -2025,7 +2027,7 @@ mod tests {
             let bound_session = session();
             let device_caps = call::<GetCapabilities>(&bound, &bound_session, &()).await.unwrap();
             assert!(device_caps.lighting_enabled);
-            let lighting = capabilities(bound.lighting.unwrap());
+            let lighting = capabilities(bound.lighting.as_ref().unwrap());
             assert_eq!(lighting.overlay_capacity, super::super::super::lighting::RYNK_LIGHTING_TRANSACTION_CAPACITY as u16);
             assert_eq!(lighting.logical_key_count, 2);
             assert_eq!(lighting.physical_key_count, 1);
@@ -2402,7 +2404,7 @@ mod tests {
             ));
             let session = session();
 
-            let lighting = capabilities(service.lighting.unwrap());
+            let lighting = capabilities(service.lighting.as_ref().unwrap());
             assert!(!lighting.features.contains(LightingFeatureFlags::LAYER_SCENES));
             assert!(
                 lighting.features.contains(LightingFeatureFlags::COMPILED_LAYER_SCENES),
@@ -2502,7 +2504,7 @@ mod tests {
                 )
                 .with_controls(controls);
 
-            let lighting = capabilities(service.lighting.unwrap());
+            let lighting = capabilities(service.lighting.as_ref().unwrap());
             assert!(lighting.features.contains(LightingFeatureFlags::LAYER_SCENES));
             assert!(lighting.features.contains(LightingFeatureFlags::OVERLAY_READBACK));
             assert!(lighting.features.contains(LightingFeatureFlags::COMPILED_LAYER_SCENES));
