@@ -2,12 +2,11 @@
 
 use rmk_types::protocol::rynk::command::{GetPointingCapabilities, GetPointingConfig, SetPointingConfig};
 use rmk_types::protocol::rynk::{
-    POINTING_MODE_CURSOR_REMAP, POINTING_MODE_KEYPAD, PointingCapabilities, PointingConfig, RynkError,
-    SetPointingConfigRequest,
+    POINTING_MODE_CURSOR_REMAP, POINTING_MODE_KEYPAD, PointingCapabilities, PointingConfig, RynkError, RynkMessage,
 };
 
 use super::super::RynkService;
-use super::Handle;
+use super::{Handle, HandleBulk};
 use crate::input_device::pointing_config;
 
 impl Handle<GetPointingConfig> for RynkService<'_> {
@@ -16,10 +15,11 @@ impl Handle<GetPointingConfig> for RynkService<'_> {
     }
 }
 
-impl Handle<SetPointingConfig> for RynkService<'_> {
-    async fn handle(&self, r: SetPointingConfigRequest) -> Result<PointingConfig, RynkError> {
+impl HandleBulk<SetPointingConfig> for RynkService<'_> {
+    async fn handle_bulk(&self, msg: &mut RynkMessage<'_>) -> Result<(), RynkError> {
         let (_, _, layers) = self.ctx.keymap_dimensions();
-        pointing_config::replace(r.config, layers).await
+        pointing_config::replace_encoded(msg.payload(), layers).await?;
+        pointing_config::with_current(|cfg| msg.encode_response(cfg))
     }
 }
 

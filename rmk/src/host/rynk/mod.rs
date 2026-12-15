@@ -123,7 +123,7 @@ impl<'a> RynkService<'a> {
             Cmd::SetBehaviorConfig => serve::<command::SetBehaviorConfig, _>(self, msg).await,
 
             Cmd::GetPointingConfig => serve::<command::GetPointingConfig, _>(self, msg).await,
-            Cmd::SetPointingConfig => serve::<command::SetPointingConfig, _>(self, msg).await,
+            Cmd::SetPointingConfig => serve_bulk::<command::SetPointingConfig, _>(self, msg).await,
             Cmd::GetPointingCapabilities => serve::<command::GetPointingCapabilities, _>(self, msg).await,
 
             Cmd::GetConnectionType => serve::<command::GetConnectionType, _>(self, msg).await,

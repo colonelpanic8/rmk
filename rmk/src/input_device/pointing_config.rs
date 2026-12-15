@@ -14,7 +14,7 @@ use embassy_sync::mutex::Mutex;
 use rmk_macro::{event, processor};
 use rmk_types::pointing::PointingMode;
 use rmk_types::protocol::rynk::{
-    POINTING_DEVICE_CAPACITY, POINTING_LAYER_OVERRIDE_CAPACITY, PointingConfig, RynkError,
+    POINTING_DEVICE_CAPACITY, POINTING_LAYER_OVERRIDE_CAPACITY, PointingConfig, RynkError, SetPointingConfigRequest,
 };
 
 use crate::event::{LayerChangeEvent, PointingProcessorEvent, publish_event};
@@ -75,9 +75,51 @@ pub fn get() -> PointingConfig {
     STATE.lock(|cell| *cell.borrow())
 }
 
+/// Borrow the current configuration without copying the full table onto the stack.
+pub(crate) fn with_current<R>(f: impl FnOnce(&PointingConfig) -> R) -> R {
+    STATE.lock(|cell| f(&cell.borrow()))
+}
+
 /// The configured mode for `device_id` on `layer`, without copying the full table.
 pub fn mode_for(device_id: u8, layer: u8) -> Option<PointingMode> {
     STATE.lock(|cell| cell.borrow().mode_for(device_id, layer))
+}
+
+/// Replace the configuration from its postcard-encoded [`SetPointingConfigRequest`] bytes,
+/// keeping zero copies of the 324-byte [`PointingConfig`] alive across `.await` points.
+pub(crate) async fn replace_encoded(payload: &[u8], layers: usize) -> Result<(), RynkError> {
+    #[inline(never)]
+    fn decode_and_validate(payload: &[u8], layers: usize) -> Result<u16, RynkError> {
+        let req: SetPointingConfigRequest = postcard::from_bytes(payload).map_err(|_| RynkError::Malformed)?;
+        validate(&req.config, layers)?;
+        Ok(req.config.revision)
+    }
+
+    #[inline(never)]
+    fn decode_with_revision(payload: &[u8], revision: u16) -> PointingConfig {
+        let mut config = postcard::from_bytes::<SetPointingConfigRequest>(payload)
+            .expect("pointing config payload already validated")
+            .config;
+        config.revision = revision;
+        config
+    }
+
+    let expected_revision = decode_and_validate(payload, layers)?;
+    {
+        let _guard = REPLACE_LOCK.lock().await;
+        if expected_revision != STATE.lock(|cell| cell.borrow().revision) {
+            return Err(RynkError::Invalid);
+        }
+        let next_revision = expected_revision.wrapping_add(1);
+        #[cfg(feature = "storage")]
+        store(StorageItem::PointingConfig(decode_with_revision(payload, next_revision)))
+            .await
+            .or(Err(RynkError::StorageFault))?;
+        let committed = decode_with_revision(payload, next_revision);
+        STATE.lock(|cell| *cell.borrow_mut() = committed);
+    }
+    publish_event(PointingConfigChangeEvent);
+    Ok(())
 }
 
 /// Replace the configuration, persist it, and re-point the pads.
@@ -253,6 +295,30 @@ mod tests {
             assert_eq!(replace(config, 2).await, Err(RynkError::Invalid));
             assert_eq!(get().revision, before.revision);
         });
+    }
+
+    #[test]
+    fn replace_encoded_rejects_malformed_and_commits_valid() {
+        let mut buf = [0u8; 512];
+        let run = async {
+            assert_eq!(replace_encoded(&[0xFF; 4], 2).await, Err(RynkError::Malformed));
+
+            let before = with_current(|cfg| *cfg);
+            let mut config = configured(1, 0);
+            config.revision = before.revision;
+            let bytes = postcard::to_slice(&SetPointingConfigRequest { config }, &mut buf).unwrap();
+            replace_encoded(bytes, 2).await.unwrap();
+            let after = with_current(|cfg| *cfg);
+            assert_eq!(after.revision, before.revision.wrapping_add(1));
+            assert_eq!(after.device_count, 1);
+
+            // Replaying the same encoded payload now fails the revision check.
+            assert_eq!(replace_encoded(bytes, 2).await, Err(RynkError::Invalid));
+        };
+        #[cfg(feature = "storage")]
+        with_storage_task(Flash::new(), run);
+        #[cfg(not(feature = "storage"))]
+        crate::test_support::test_block_on(run);
     }
 
     #[cfg(feature = "storage")]
