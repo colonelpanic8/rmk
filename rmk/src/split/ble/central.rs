@@ -20,7 +20,7 @@ use crate::sleep::report_activity;
 use crate::split::ble::PeerAddress;
 use crate::split::driver::{PeripheralManager, SplitDriverError, SplitReader, SplitWriter, set_peripheral_connected};
 use crate::split::{PeripheralMatrixConfig, SPLIT_MESSAGE_MAX_SIZE, SplitMessage};
-use crate::storage::{StorageItem, StorageKey, StorageValue, read, store_unchecked};
+use crate::storage::{StorageItem, StorageKey, StorageValue, read};
 
 static PERIPHERAL_FOUND: Signal<crate::RawMutex, (u8, BdAddr)> = Signal::new();
 
@@ -156,7 +156,10 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
                         let addr = addr.into_inner();
                         info!("Scanned new peripheral {:?}", addr);
                         *slot = SlotState::Disconnected(addr);
-                        store_unchecked(StorageItem::PeerAddress(PeerAddress::new(id, true, addr))).await;
+                        crate::storage::store_unchecked_with((id, addr), |(id, addr)| {
+                            StorageItem::PeerAddress(PeerAddress::new(id, true, addr))
+                        })
+                        .await;
                     }
                     _ => {}
                 }

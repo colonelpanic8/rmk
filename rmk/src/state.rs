@@ -137,7 +137,7 @@ pub(crate) async fn toggle_preferred() {
         new = c.preferred;
     });
     info!("Switching preferred transport to: {:?}", new);
-    crate::storage::store_unchecked(crate::storage::StorageItem::ConnectionType(new)).await;
+    crate::storage::store_unchecked_with(new, crate::storage::StorageItem::ConnectionType).await;
 }
 
 /// The selected BLE profile.

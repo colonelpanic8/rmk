@@ -11,7 +11,7 @@ use trouble_host::prelude::*;
 #[cfg(all(feature = "_ble", feature = "storage"))]
 use {
     super::ble::PeerAddress,
-    crate::storage::{StorageItem, store_unchecked},
+    crate::storage::StorageItem,
 };
 
 use super::SplitMessage;
@@ -135,7 +135,10 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                         #[cfg(all(feature = "_ble", feature = "storage"))]
                         SplitMessage::ClearPeer => {
                             // Clear the peer address
-                            store_unchecked(StorageItem::PeerAddress(PeerAddress::new(0, false, [0; 6]))).await;
+                            crate::storage::store_unchecked_with(0u8, |id| {
+                                StorageItem::PeerAddress(PeerAddress::new(id, false, [0; 6]))
+                            })
+                            .await;
                         }
                         SplitMessage::KeyboardIndicator(indicator) => {
                             // Publish KeyboardIndicator event

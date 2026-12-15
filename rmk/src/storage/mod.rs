@@ -94,15 +94,17 @@ pub(crate) fn store_unchecked(item: StorageItem) -> impl Future<Output = ()> {
 
 /// Write `val` by constructing its [`StorageItem`] only when the channel is ready,
 /// so the returned future stores `T` across `.await` instead of a full [`StorageItem`].
-pub(crate) fn store_unchecked_with<T>(val: T, build: fn(T) -> StorageItem) -> impl Future<Output = ()> {
+pub(crate) fn store_unchecked_with<T: Clone>(val: T, build: fn(T) -> StorageItem) -> impl Future<Output = ()> {
     let mut val = Some(val);
-    poll_fn(move |cx| {
+    poll_fn(move |cx| loop {
         if FLASH_CHANNEL.poll_ready_to_send(cx).is_pending() {
             return core::task::Poll::Pending;
         }
-        let item = build(val.take().expect("polled after completion"));
-        let _ = FLASH_CHANNEL.try_send((FlashOperationMessage::Store(item), None));
-        core::task::Poll::Ready(())
+        let next = val.take().expect("polled after completion");
+        match FLASH_CHANNEL.try_send((FlashOperationMessage::Store(build(next.clone())), None)) {
+            Ok(()) => return core::task::Poll::Ready(()),
+            Err(TrySendError::Full(_)) => val = Some(next),
+        }
     })
 }
 
@@ -127,7 +129,7 @@ pub const USER_DATA_MAX_SIZE: usize = 16;
 /// `Err` when `bytes` is longer than [`USER_DATA_MAX_SIZE`].
 pub async fn store_user_data(slot: u8, bytes: &[u8]) -> Result<(), heapless::CapacityError> {
     let data = heapless::Vec::from_slice(bytes)?;
-    store_unchecked(StorageItem::UserData { slot, data }).await;
+    store_unchecked_with((slot, data), |(slot, data)| StorageItem::UserData { slot, data }).await;
     Ok(())
 }
 
