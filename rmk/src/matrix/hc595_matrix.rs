@@ -31,12 +31,12 @@
 //! .await;
 //! ```
 
+#[cfg(feature = "async_matrix")]
+use embassy_futures::select::select_array;
 use embassy_time::Timer;
 use embedded_hal::digital::OutputPin;
 use embedded_hal_async::spi::SpiDevice;
 use rmk_macro::input_device;
-#[cfg(feature = "async_matrix")]
-use {embassy_futures::select::select_array, embedded_hal_async::digital::Wait};
 
 use crate::debounce::{DebounceState, DebouncerTrait};
 use crate::event::KeyboardEvent;
@@ -215,6 +215,8 @@ mod tests {
 
     use embassy_futures::select::{Either, select};
     use embassy_time::{Duration, Timer};
+    use embedded_hal::digital::InputPin;
+    use embedded_hal_async::digital::Wait;
     use embedded_hal_async::spi::Operation;
 
     use super::*;
