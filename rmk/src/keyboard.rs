@@ -25,7 +25,7 @@ use crate::event::{ClearPeerEvent, publish_event};
 use crate::hid::{KeyboardReport, Report};
 use crate::keyboard::combo::Combo;
 use crate::keyboard::fork::ActiveFork;
-use crate::keyboard::held_buffer::{HeldBuffer, HeldKey, KeyState};
+use crate::keyboard::held_buffer::{HOLD_BUFFER_SIZE, HeldBuffer, HeldKey, KeyState};
 use crate::keyboard::mouse::{MouseAction, MouseState};
 use crate::keyboard::oneshot::OneShotState;
 use crate::keymap::KeyMap;
@@ -42,8 +42,6 @@ pub(crate) mod mouse;
 pub(crate) mod oneshot;
 #[cfg(feature = "steno")]
 pub(crate) mod steno;
-
-use crate::keymap::HOLD_BUFFER_SIZE;
 
 // Timestamp of the last key action, the value is the number of seconds since the boot
 #[cfg(feature = "_ble")]
@@ -264,9 +262,6 @@ pub struct Keyboard<'a> {
     /// Mouse state (report, acceleration, repeat counters, repeat deadlines)
     mouse: MouseState,
 
-    /// Internal media report buf
-    media_report: MediaKeyboardReport,
-
     /// Used for temporarily disabling combos
     combo_on: bool,
 
@@ -302,7 +297,6 @@ impl<'a> Keyboard<'a> {
             held_buffer: HeldBuffer::new(),
             registered: Vec::new(),
             mouse: MouseState::new(),
-            media_report: MediaKeyboardReport { usage_id: 0 },
             last_key_code: HidKeyCode::No,
             combo_on: true,
             #[cfg(feature = "steno")]
@@ -591,7 +585,7 @@ impl<'a> Keyboard<'a> {
     async fn fire_held_keys(
         &mut self,
         mut decision_for_current_key: KeyBehaviorDecision,
-        decisions: Vec<(KeyboardEventSource, HeldKeyDecision), 16>,
+        decisions: Vec<(KeyboardEventSource, HeldKeyDecision), HOLD_BUFFER_SIZE>,
     ) -> (bool, KeyBehaviorDecision) {
         let mut keyboard_state_updated = false;
         // Fire buffered keys
@@ -763,7 +757,6 @@ impl<'a> Keyboard<'a> {
                             .await;
                     }
                 }
-                _ => (),
             }
         }
         (keyboard_state_updated, decision_for_current_key)
@@ -1879,9 +1872,11 @@ impl<'a> Keyboard<'a> {
 
     /// Process consumer control action. Consumer control keys are keys in hid consumer page, such as media keys.
     async fn process_action_consumer_control(&mut self, key: ConsumerKey, event: KeyboardEvent) {
-        self.media_report.usage_id = if event.pressed { key.into() } else { 0 };
-
-        self.send_media_report().await;
+        self.send_report(Report::MediaKeyboardReport(MediaKeyboardReport {
+            usage_id: if event.pressed { key.into() } else { 0 },
+        }))
+        .await;
+        yield_now().await;
     }
 
     /// Process system control action. System control keys are keys in system page, such as power key.
@@ -1903,8 +1898,10 @@ impl<'a> Keyboard<'a> {
         // Sync button state to keymap for conditional layer / fork consumers
         self.keymap.set_mouse_buttons(self.mouse.report.buttons);
 
+        // Movement and wheel repeats are paced by the repeat interval; button events go out at once.
         if let MouseAction::SendReport = action {
-            self.send_mouse_report().await;
+            self.send_report(Report::MouseReport(self.mouse.get_report())).await;
+            yield_now().await;
         }
     }
 
@@ -2211,24 +2208,6 @@ impl<'a> Keyboard<'a> {
         yield_now().await;
     }
 
-    /// Send media report if needed
-    pub(crate) async fn send_media_report(&mut self) {
-        self.send_report(Report::MediaKeyboardReport(self.media_report)).await;
-        self.media_report.usage_id = 0;
-        yield_now().await;
-    }
-
-    /// Send mouse report. Rate is implicitly bounded by the repeat interval
-    /// for movement/wheel, but button events are sent immediately.
-    pub(crate) async fn send_mouse_report(&mut self) {
-        let report = self.mouse.get_report();
-        let scale = self.keymap.mouse_layer_scale();
-        let mut report = self.mouse.scale_report(report, scale);
-        report.buttons |= crate::input_device::pointing::device_held_buttons();
-        self.send_report(Report::MouseReport(report)).await;
-        yield_now().await;
-    }
-
     /// Register a pressed key.
     fn register_key(&mut self, key: HidKeyCode, mods: ModifierCombination, event: KeyboardEvent) {
         if key == HidKeyCode::No && mods.into_bits() == 0 {
@@ -2331,8 +2310,6 @@ pub enum KeyBehaviorDecision {
 #[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum HeldKeyDecision {
-    // Ignore it
-    Ignore,
     // Unilateral tap triggered
     UnilateralTap,
     // Flow tap triggered, all held morse keys should be triggered as tapping
@@ -2345,8 +2322,6 @@ pub enum HeldKeyDecision {
     TapOnOtherKeyPress,
     // Used for the buffered key which is releasing now
     Release,
-    // Releasing a key that is pressed before any keys in the buffer
-    NotInBuffer,
     // The held key is a normal key,
     // It will always be added to the decision list, and the decision will be made later
     Normal,
