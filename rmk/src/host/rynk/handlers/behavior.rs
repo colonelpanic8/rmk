@@ -31,8 +31,8 @@ impl Handle<SetBehaviorConfig> for RynkService<'_> {
     }
 }
 
-impl Handle<GetBehaviorOptions> for RynkService<'_> {
-    async fn handle(&self, _: ()) -> Result<BehaviorOptions, RynkError> {
+impl HandleSync<GetBehaviorOptions> for RynkService<'_> {
+    fn handle_sync(&self, _: ()) -> Result<BehaviorOptions, RynkError> {
         Ok(self.ctx.behavior_options())
     }
 }
@@ -47,8 +47,8 @@ impl Handle<SetBehaviorOptions> for RynkService<'_> {
     }
 }
 
-impl Handle<GetAutoMouseLayerConfigs> for RynkService<'_> {
-    async fn handle(&self, _: ()) -> Result<AutoMouseLayerConfigState, RynkError> {
+impl HandleSync<GetAutoMouseLayerConfigs> for RynkService<'_> {
+    fn handle_sync(&self, _: ()) -> Result<AutoMouseLayerConfigState, RynkError> {
         Ok(AutoMouseLayerConfigState {
             capacity: crate::MAX_AUTO_MOUSE_LAYERS as u8,
             configs: self.ctx.auto_mouse_layer_configs(),

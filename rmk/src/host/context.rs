@@ -2,8 +2,6 @@
 
 use embassy_time::Duration;
 use rmk_types::action::{EncoderAction, KeyAction};
-#[cfg(feature = "rynk")]
-use rmk_types::auto_mouse::AutoMouseLayerConfig;
 use rmk_types::battery::BatteryStatus;
 use rmk_types::combo::{Combo as ComboConfig, ComboDefinition};
 use rmk_types::connection::{ConnectionStatus, ConnectionType};
@@ -465,8 +463,6 @@ impl<'a> KeyboardContext<'a> {
             return Ok(false);
         }
         #[cfg(feature = "storage")]
-        let hold_trigger_positions = self.keymap.morse_hold_trigger_positions();
-        #[cfg(feature = "storage")]
         {
             store(StorageItem::MorseProfile {
                 idx,
@@ -478,6 +474,7 @@ impl<'a> KeyboardContext<'a> {
                 name: MorseProfileName::new(),
             })
             .await?;
+            let hold_trigger_positions = self.keymap.morse_hold_trigger_positions();
             store(StorageItem::MorseHoldTriggerPositions(hold_trigger_positions)).await?;
         }
         Ok(true)
@@ -572,7 +569,7 @@ impl<'a> KeyboardContext<'a> {
 
     #[cfg(feature = "rynk")]
     pub fn auto_mouse_layer_configs(&self) -> AutoMouseLayerConfigs {
-        self.keymap.auto_mouse_layer_configs().into_iter().collect()
+        self.keymap.auto_mouse_layer_configs()
     }
 
     /// Atomically replace the auto mouse layer table after validating every
@@ -603,12 +600,17 @@ impl<'a> KeyboardContext<'a> {
             }
         }
 
-        let firmware_configs: heapless::Vec<AutoMouseLayerConfig, { crate::MAX_AUTO_MOUSE_LAYERS }> =
-            configs.into_iter().collect();
-        self.keymap.set_auto_mouse_layer_configs(firmware_configs.clone());
-        publish_event(AutoMouseLayerConfigChangeEvent);
         #[cfg(feature = "storage")]
-        store(StorageItem::AutoMouseLayerConfigs(firmware_configs)).await?;
+        {
+            self.keymap.set_auto_mouse_layer_configs(configs.clone());
+            publish_event(AutoMouseLayerConfigChangeEvent);
+            store(StorageItem::AutoMouseLayerConfigs(configs)).await?;
+        }
+        #[cfg(not(feature = "storage"))]
+        {
+            self.keymap.set_auto_mouse_layer_configs(configs);
+            publish_event(AutoMouseLayerConfigChangeEvent);
+        }
         Ok(true)
     }
 

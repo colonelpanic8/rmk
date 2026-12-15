@@ -41,14 +41,14 @@ use rmk_types::protocol::rynk::{
     LightingFramePage, LightingFramePageResult, LightingFrameRequest, LightingKeysPage, LightingKeysPageResult,
     LightingLed, LightingLedId, LightingLedsPage, LightingLedsPageResult, LightingMatrixPosition, LightingNodeId,
     LightingOutput, LightingOutputCapabilities, LightingOutputCoverage, LightingOutputModeStateResult,
-    LightingOutputsPage, LightingOutputsPageResult, LightingOverlayPageRequest, LightingOverlayPageResult,
-    LightingOverlayTransactionResult, LightingPageRequest, LightingPeripheralReplicaState, LightingPhysicalKey,
-    LightingPhysicalKeysPage, LightingPhysicalKeysPageResult, LightingPoint3, LightingProgramChunk,
-    LightingProgramChunkRequest, LightingProgramChunkResult, LightingProgramStatus, LightingProgramStatusResult,
-    LightingReplicaDigests, LightingReplicaStatus, LightingReplicaStatusResult, LightingReplicationHealth,
-    LightingReplicationMachine, LightingResult, LightingRgb8, LightingRoute, LightingRoutesPage,
-    LightingRoutesPageResult, LightingRuleStatus, LightingRuleStatusResult, LightingRulesPageResult,
-    LightingRuntimeConditionalScenePageRequest,
+    LightingOutputsPage, LightingOutputsPageResult, LightingOverlayPageRequest,
+    LightingOverlayPageResult, LightingOverlayTransactionResult, LightingPageRequest,
+    LightingPeripheralReplicaState, LightingPhysicalKey, LightingPhysicalKeysPage, LightingPhysicalKeysPageResult,
+    LightingPoint3, LightingProgramChunk, LightingProgramChunkRequest, LightingProgramChunkResult,
+    LightingProgramStatus, LightingProgramStatusResult, LightingReplicaDigests, LightingReplicaStatus,
+    LightingReplicaStatusResult, LightingReplicationHealth, LightingReplicationMachine, LightingResult, LightingRgb8,
+    LightingRoute, LightingRoutesPage, LightingRoutesPageResult, LightingRuleStatus, LightingRuleStatusResult,
+    LightingRulesPageResult, LightingRuntimeConditionalScenePageRequest,
     LightingRuntimeConditionalSceneTransactionResult, LightingScenePageRequest, LightingSceneStatus,
     LightingSceneStatusResult, LightingSceneTransactionResult, LightingScenesPageResult,
     LightingStateResult, LightingUnitResult, LightingZone, LightingZoneId, LightingZoneMembershipsPage,
@@ -73,7 +73,7 @@ use super::super::lighting::{
     RynkLightingReadback,
 };
 use super::super::{RynkService, RynkSession};
-use super::Handle;
+use super::{Handle, HandleSync};
 use crate::lighting::OutputCoverage;
 
 fn controller<'s, 'a>(service: &'s RynkService<'a>) -> LightingResult<&'s RynkLightingController<'a>> {
@@ -117,8 +117,8 @@ fn runtime_conditional_scene_controller<'s, 'a>(
     }
     Ok(controller)
 }
-impl Handle<GetLightingCapabilities> for RynkService<'_> {
-    async fn handle(&self, _: ()) -> Result<LightingCapabilitiesResult, RynkError> {
+impl HandleSync<GetLightingCapabilities> for RynkService<'_> {
+    fn handle_sync(&self, _: ()) -> Result<LightingCapabilitiesResult, RynkError> {
         Ok(controller(self).map(capabilities))
     }
 }
@@ -397,8 +397,8 @@ impl Handle<GetLightingConditionalSceneStatus> for RynkService<'_> {
     }
 }
 
-impl Handle<GetLightingConditionalScenes> for RynkService<'_> {
-    async fn handle(&self, req: LightingPageRequest) -> Result<LightingConditionalScenesPageResult, RynkError> {
+impl HandleSync<GetLightingConditionalScenes> for RynkService<'_> {
+    fn handle_sync(&self, req: LightingPageRequest) -> Result<LightingConditionalScenesPageResult, RynkError> {
         let result = controller(self).and_then(|controller| {
             check_topology_revision(controller, req.topology_revision)?;
             let total_count = count(controller.conditional_scenes.len());
@@ -1296,44 +1296,44 @@ fn replica_digests_to_wire(digests: ReplicaDigests) -> LightingReplicaDigests {
     }
 }
 
-impl Handle<GetLightingKeys> for RynkService<'_> {
-    async fn handle(&self, req: LightingPageRequest) -> Result<LightingKeysPageResult, RynkError> {
+impl HandleSync<GetLightingKeys> for RynkService<'_> {
+    fn handle_sync(&self, req: LightingPageRequest) -> Result<LightingKeysPageResult, RynkError> {
         Ok(controller(self).and_then(|binding| keys_page(binding, req)))
     }
 }
 
-impl Handle<GetLightingPhysicalKeys> for RynkService<'_> {
-    async fn handle(&self, req: LightingPageRequest) -> Result<LightingPhysicalKeysPageResult, RynkError> {
+impl HandleSync<GetLightingPhysicalKeys> for RynkService<'_> {
+    fn handle_sync(&self, req: LightingPageRequest) -> Result<LightingPhysicalKeysPageResult, RynkError> {
         Ok(controller(self).and_then(|binding| physical_keys_page(binding, req)))
     }
 }
 
-impl Handle<GetLightingLeds> for RynkService<'_> {
-    async fn handle(&self, req: LightingPageRequest) -> Result<LightingLedsPageResult, RynkError> {
+impl HandleSync<GetLightingLeds> for RynkService<'_> {
+    fn handle_sync(&self, req: LightingPageRequest) -> Result<LightingLedsPageResult, RynkError> {
         Ok(controller(self).and_then(|binding| leds_page(binding, req)))
     }
 }
 
-impl Handle<GetLightingZones> for RynkService<'_> {
-    async fn handle(&self, req: LightingPageRequest) -> Result<LightingZonesPageResult, RynkError> {
+impl HandleSync<GetLightingZones> for RynkService<'_> {
+    fn handle_sync(&self, req: LightingPageRequest) -> Result<LightingZonesPageResult, RynkError> {
         Ok(controller(self).and_then(|binding| zones_page(binding, req)))
     }
 }
 
-impl Handle<GetLightingZoneMemberships> for RynkService<'_> {
-    async fn handle(&self, req: LightingPageRequest) -> Result<LightingZoneMembershipsPageResult, RynkError> {
+impl HandleSync<GetLightingZoneMemberships> for RynkService<'_> {
+    fn handle_sync(&self, req: LightingPageRequest) -> Result<LightingZoneMembershipsPageResult, RynkError> {
         Ok(controller(self).and_then(|binding| zone_memberships_page(binding, req)))
     }
 }
 
-impl Handle<GetLightingOutputs> for RynkService<'_> {
-    async fn handle(&self, req: LightingPageRequest) -> Result<LightingOutputsPageResult, RynkError> {
+impl HandleSync<GetLightingOutputs> for RynkService<'_> {
+    fn handle_sync(&self, req: LightingPageRequest) -> Result<LightingOutputsPageResult, RynkError> {
         Ok(controller(self).and_then(|binding| outputs_page(binding, req)))
     }
 }
 
-impl Handle<GetLightingRoutes> for RynkService<'_> {
-    async fn handle(&self, req: LightingPageRequest) -> Result<LightingRoutesPageResult, RynkError> {
+impl HandleSync<GetLightingRoutes> for RynkService<'_> {
+    fn handle_sync(&self, req: LightingPageRequest) -> Result<LightingRoutesPageResult, RynkError> {
         Ok(controller(self).and_then(|binding| routes_page(binding, req)))
     }
 }
@@ -1594,7 +1594,8 @@ fn routes_page(binding: &RynkLightingController<'_>, req: LightingPageRequest) -
     })
 }
 
-pub(in crate::host::rynk) async fn serve_begin(
+#[inline(never)]
+pub(in crate::host::rynk) fn serve_begin(
     service: &RynkService<'_>,
     _session: &RynkSession,
     msg: &mut RynkMessage<'_>,
@@ -1612,7 +1613,8 @@ fn begin(
     controller(service)?.begin_overlay(req.expected_revision, req.cell_count, now_ms)
 }
 
-pub(in crate::host::rynk) async fn serve_put(
+#[inline(never)]
+pub(in crate::host::rynk) fn serve_put(
     service: &RynkService<'_>,
     _session: &RynkSession,
     msg: &mut RynkMessage<'_>,
@@ -1644,7 +1646,8 @@ async fn commit(
     controller(service)?.commit_overlay(req.transaction_id, now_ms).await
 }
 
-pub(in crate::host::rynk) async fn serve_abort(
+#[inline(never)]
+pub(in crate::host::rynk) fn serve_abort(
     service: &RynkService<'_>,
     _session: &RynkSession,
     msg: &mut RynkMessage<'_>,
@@ -1767,14 +1770,14 @@ fn program_status(store: &dyn LightingProgramStore) -> LightingProgramStatus {
     }
 }
 
-impl Handle<GetLightingProgramStatus> for RynkService<'_> {
-    async fn handle(&self, _: ()) -> Result<LightingProgramStatusResult, RynkError> {
+impl HandleSync<GetLightingProgramStatus> for RynkService<'_> {
+    fn handle_sync(&self, _: ()) -> Result<LightingProgramStatusResult, RynkError> {
         Ok(program_store(self).map(program_status))
     }
 }
 
-impl Handle<GetLightingProgramChunk> for RynkService<'_> {
-    async fn handle(&self, req: LightingProgramChunkRequest) -> Result<LightingProgramChunkResult, RynkError> {
+impl HandleSync<GetLightingProgramChunk> for RynkService<'_> {
+    fn handle_sync(&self, req: LightingProgramChunkRequest) -> Result<LightingProgramChunkResult, RynkError> {
         Ok(program_store(self).and_then(|store| {
             let (total, crc) = store.loaded();
             if req.offset > total {
@@ -1796,8 +1799,8 @@ impl Handle<GetLightingProgramChunk> for RynkService<'_> {
     }
 }
 
-impl Handle<PutLightingProgramChunk> for RynkService<'_> {
-    async fn handle(&self, req: PutLightingProgramChunkRequest) -> Result<LightingUnitResult, RynkError> {
+impl HandleSync<PutLightingProgramChunk> for RynkService<'_> {
+    fn handle_sync(&self, req: PutLightingProgramChunkRequest) -> Result<LightingUnitResult, RynkError> {
         Ok(program_store(self).and_then(|store| {
             if store.stage(req.offset, &req.bytes) {
                 Ok(())
@@ -1808,8 +1811,8 @@ impl Handle<PutLightingProgramChunk> for RynkService<'_> {
     }
 }
 
-impl Handle<CommitLightingProgram> for RynkService<'_> {
-    async fn handle(&self, req: CommitLightingProgramRequest) -> Result<LightingProgramStatusResult, RynkError> {
+impl HandleSync<CommitLightingProgram> for RynkService<'_> {
+    fn handle_sync(&self, req: CommitLightingProgramRequest) -> Result<LightingProgramStatusResult, RynkError> {
         Ok(program_store(self).and_then(|store| {
             if store.commit(req.len, req.crc) {
                 Ok(program_status(store))

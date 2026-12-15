@@ -20,6 +20,8 @@ use rmk_types::protocol::rynk::{SplitCentralLatencyPolicy, SplitCentralLatencySt
 use rmk_types::protocol::rynk::{SplitTransportForce, SplitTransportState};
 
 use super::super::RynkService;
+#[cfg(feature = "_ble")]
+use super::Handle;
 use super::HandleSync;
 
 #[cfg(all(feature = "_ble", feature = "split"))]
@@ -70,15 +72,15 @@ impl HandleSync<GetConnectionStatus> for RynkService<'_> {
 }
 
 #[cfg(all(feature = "_ble", feature = "split"))]
-impl Handle<GetSplitCentralLatency> for RynkService<'_> {
-    async fn handle(&self, _: ()) -> Result<SplitCentralLatencyState, RynkError> {
+impl HandleSync<GetSplitCentralLatency> for RynkService<'_> {
+    fn handle_sync(&self, _: ()) -> Result<SplitCentralLatencyState, RynkError> {
         Ok(crate::split::ble::central::latency_state().into())
     }
 }
 
 #[cfg(all(feature = "_ble", feature = "split"))]
-impl Handle<SetSplitCentralLatency> for RynkService<'_> {
-    async fn handle(&self, policy: SplitCentralLatencyPolicy) -> Result<SplitCentralLatencyState, RynkError> {
+impl HandleSync<SetSplitCentralLatency> for RynkService<'_> {
+    fn handle_sync(&self, policy: SplitCentralLatencyPolicy) -> Result<SplitCentralLatencyState, RynkError> {
         crate::split::ble::central::set_latency_policy(policy.into()).map_err(|_| RynkError::Invalid)?;
         Ok(crate::split::ble::central::latency_state().into())
     }
@@ -125,8 +127,8 @@ impl HandleSync<DisconnectBleProfile> for RynkService<'_> {
 /// `Cmd::ClearAllBleProfiles` — wipes every host bond while preserving split
 /// peripheral and dongle bonds.
 #[cfg(feature = "_ble")]
-impl Handle<ClearAllBleProfiles> for RynkService<'_> {
-    async fn handle(&self, _: ()) -> Result<(), RynkError> {
+impl HandleSync<ClearAllBleProfiles> for RynkService<'_> {
+    fn handle_sync(&self, _: ()) -> Result<(), RynkError> {
         crate::channel::BLE_PROFILE_CHANNEL
             .try_send(crate::ble::profile::BleProfileAction::ClearAllBonds)
             .map_err(|_| RynkError::NotReady)
@@ -134,8 +136,8 @@ impl Handle<ClearAllBleProfiles> for RynkService<'_> {
 }
 
 #[cfg(feature = "_ble")]
-impl Handle<GetBleName> for RynkService<'_> {
-    async fn handle(&self, _: ()) -> Result<BleName, RynkError> {
+impl HandleSync<GetBleName> for RynkService<'_> {
+    fn handle_sync(&self, _: ()) -> Result<BleName, RynkError> {
         Ok(crate::ble::name::current())
     }
 }
@@ -153,8 +155,8 @@ impl Handle<SetBleName> for RynkService<'_> {
 
 /// `Cmd::GetAutoSwitchTransport` — whether the cable drives the preference.
 #[cfg(feature = "_ble")]
-impl Handle<GetAutoSwitchTransport> for RynkService<'_> {
-    async fn handle(&self, _: ()) -> Result<bool, RynkError> {
+impl HandleSync<GetAutoSwitchTransport> for RynkService<'_> {
+    fn handle_sync(&self, _: ()) -> Result<bool, RynkError> {
         Ok(crate::state::auto_switch_transport())
     }
 }
@@ -202,8 +204,8 @@ fn split_transport_state() -> SplitTransportState {
 /// `Cmd::GetSplitTransport` — selector snapshot; meaningful only on boards
 /// with an automatic split transport (`auto` is false otherwise).
 #[cfg(feature = "split")]
-impl Handle<GetSplitTransport> for RynkService<'_> {
-    async fn handle(&self, _: ()) -> Result<SplitTransportState, RynkError> {
+impl HandleSync<GetSplitTransport> for RynkService<'_> {
+    fn handle_sync(&self, _: ()) -> Result<SplitTransportState, RynkError> {
         Ok(split_transport_state())
     }
 }
@@ -217,8 +219,8 @@ impl Handle<GetSplitTransport> for RynkService<'_> {
 /// and may still show the pre-force selection while the handoff is in
 /// flight — poll `GetSplitTransport` for the settled state.
 #[cfg(feature = "split")]
-impl Handle<SetSplitTransportForce> for RynkService<'_> {
-    async fn handle(&self, force: SplitTransportForce) -> Result<SplitTransportState, RynkError> {
+impl HandleSync<SetSplitTransportForce> for RynkService<'_> {
+    fn handle_sync(&self, force: SplitTransportForce) -> Result<SplitTransportState, RynkError> {
         use crate::split::selector;
         if !selector::auto_enabled() {
             return Err(RynkError::Invalid);
