@@ -14,7 +14,9 @@ use sequential_storage::cache::Cache;
 use sequential_storage::cache::key_pointers::ArrayKeyPointers;
 use sequential_storage::cache::page_pointers::ArrayPagePointers;
 use sequential_storage::cache::page_states::CalculatedPageStates;
-use sequential_storage::map::{Key as MapKey, MapConfig, MapStorage, PostcardValue, SerializationError};
+use sequential_storage::map::{
+    Key as MapKey, MapConfig, MapStorage, PostcardValue, SerializationError, Value as MapValue,
+};
 #[cfg(feature = "host")]
 use {
     crate::keyboard::combo::ComboConfig,
@@ -318,6 +320,32 @@ pub(crate) enum StorageValue {
 
 impl<'a> PostcardValue<'a> for StorageValue {}
 
+/// Wire-compatible proxy for `StorageValue::StorageConfig(u32)` (variant tag 0) so
+/// `Storage::new` does not hold a full `StorageValue` across `.await` points.
+struct SchemaConfigValue(u32);
+
+impl<'a> MapValue<'a> for SchemaConfigValue {
+    fn serialize_into(&self, buffer: &mut [u8]) -> Result<usize, SerializationError> {
+        if buffer.is_empty() {
+            return Err(SerializationError::BufferTooSmall);
+        }
+        buffer[0] = 0;
+        let used = postcard::to_slice(&self.0, &mut buffer[1..])
+            .map(|slice| slice.len())
+            .map_err(SerializationError::from)?;
+        Ok(1 + used)
+    }
+
+    fn deserialize_from(buffer: &'a [u8]) -> Result<(Self, usize), SerializationError> {
+        let (&tag, rest) = buffer.split_first().ok_or(SerializationError::InvalidFormat)?;
+        if tag != 0 {
+            return Err(SerializationError::InvalidFormat);
+        }
+        let (hash, tail): (u32, &[u8]) = postcard::take_from_bytes(rest).map_err(SerializationError::from)?;
+        Ok((Self(hash), buffer.len() - tail.len()))
+    }
+}
+
 /// Subset of [`StorageValue`] that tasks fetch via [`read`], keeping [`REPLY`] small in `.bss`.
 #[derive(Clone, Debug)]
 enum ReadValue {
@@ -430,12 +458,21 @@ pub(crate) const SCHEMA_HASH: u32 = {
     hash
 };
 
+const STORAGE_PAGE_POINTERS: usize = 16;
+#[cfg(feature = "host")]
+const STORAGE_KEY_POINTERS: usize = 16;
+#[cfg(not(feature = "host"))]
+const STORAGE_KEY_POINTERS: usize = 8;
+
+type StorageCache = Cache<
+    CalculatedPageStates,
+    ArrayPagePointers<STORAGE_PAGE_POINTERS>,
+    ArrayKeyPointers<StorageKey, STORAGE_KEY_POINTERS>,
+    StorageKey,
+>;
+
 pub struct Storage<F: AsyncNorFlash> {
-    pub(crate) flash: MapStorage<
-        StorageKey,
-        F,
-        Cache<CalculatedPageStates, ArrayPagePointers<32>, ArrayKeyPointers<StorageKey, 32>, StorageKey>,
-    >,
+    pub(crate) flash: MapStorage<StorageKey, F, StorageCache>,
     pub(crate) buffer: [u8; BUFFER_SIZE],
     #[cfg(feature = "host")]
     pub(crate) clear_layout: bool,
@@ -514,34 +551,68 @@ impl<F: AsyncNorFlash> Storage<F> {
                 ArrayKeyPointers::new(),
             )
         };
-        let mut storage = Self {
-            flash: MapStorage::new(flash, MapConfig::new(storage_range.clone()), cache()),
-            buffer: [0; BUFFER_SIZE],
-            #[cfg(feature = "host")]
-            clear_layout: false,
-        };
+        // Keep either `MapStorage<..., F, ...>` or the raw `F` in one enum slot so
+        // `Storage::new`'s future never stores two copies of `F` across `erase().await`.
+        #[allow(clippy::large_enum_variant)]
+        enum FlashSlot<F: AsyncNorFlash> {
+            Map(MapStorage<StorageKey, F, StorageCache>),
+            Raw(F),
+            Empty,
+        }
 
-        let stored = storage.fetch(StorageKey::StorageConfig).await;
+        let mut buffer = [0; BUFFER_SIZE];
+        let mut slot = FlashSlot::Map(MapStorage::new(flash, MapConfig::new(storage_range.clone()), cache()));
+        #[cfg(feature = "host")]
+        let mut clear_layout = false;
+
+        let stored = match &mut slot {
+            FlashSlot::Map(map) => map
+                .fetch_item::<SchemaConfigValue>(&mut buffer, &StorageKey::StorageConfig)
+                .await
+                .map_err(|e| print_storage_error::<F>(e)),
+            _ => unreachable!(),
+        };
         if storage_config.clear_storage
-            || !matches!(stored, Ok(Some(StorageValue::StorageConfig(schema_hash))) if schema_hash == SCHEMA_HASH)
+            || !matches!(stored, Ok(Some(SchemaConfigValue(schema_hash))) if schema_hash == SCHEMA_HASH)
         {
             debug!("Clearing storage!");
             // An erase never invalidates the cache the probing `fetch` filled, so rebuild the map
             // with a fresh one. Nothing else is written back: reads now miss and the RAM defaults stand.
-            let (mut raw, _) = storage.flash.destroy();
-            let _ = raw.erase(storage_range.start, storage_range.end).await;
-            storage.flash = MapStorage::new(raw, MapConfig::new(storage_range), cache());
-            let _ = storage.put(StorageItem::StorageConfig(SCHEMA_HASH)).await;
+            let FlashSlot::Map(map) = core::mem::replace(&mut slot, FlashSlot::Empty) else {
+                unreachable!();
+            };
+            let (raw, _) = map.destroy();
+            slot = FlashSlot::Raw(raw);
+            if let FlashSlot::Raw(raw) = &mut slot {
+                let _ = raw.erase(storage_range.start, storage_range.end).await;
+            }
+            let FlashSlot::Raw(raw) = core::mem::replace(&mut slot, FlashSlot::Empty) else {
+                unreachable!();
+            };
+            slot = FlashSlot::Map(MapStorage::new(raw, MapConfig::new(storage_range), cache()));
+            if let FlashSlot::Map(map) = &mut slot {
+                let _ = map
+                    .store_item(&mut buffer, &StorageKey::StorageConfig, &SchemaConfigValue(SCHEMA_HASH))
+                    .await;
+            }
             // The erase already handed the compiled-in layout the win: reads miss and the RAM
             // defaults stand, so there is nothing for `clear_layout` to overwrite.
         } else {
             #[cfg(feature = "host")]
             {
-                storage.clear_layout = storage_config.clear_layout;
+                clear_layout = storage_config.clear_layout;
             }
         }
 
-        storage
+        let FlashSlot::Map(flash) = slot else {
+            unreachable!();
+        };
+        Self {
+            flash,
+            buffer,
+            #[cfg(feature = "host")]
+            clear_layout,
+        }
     }
 
     /// Overwrite every item the layout owns with the compiled-in defaults, so a value a host
@@ -872,6 +943,23 @@ mod tests {
                 Ok(Some(StorageValue::ConnectionType(ConnectionType::Ble)))
             ));
         });
+    }
+
+    #[test]
+    fn schema_config_value_matches_storage_value_encoding() {
+        for hash in [0u32, 1, 0x7f, 0x80, SCHEMA_HASH, u32::MAX] {
+            let mut expected = [0u8; 16];
+            let expected_len =
+                MapValue::serialize_into(&StorageValue::StorageConfig(hash), &mut expected).unwrap();
+
+            let mut actual = [0u8; 16];
+            let actual_len = MapValue::serialize_into(&SchemaConfigValue(hash), &mut actual).unwrap();
+            assert_eq!(&actual[..actual_len], &expected[..expected_len]);
+
+            let (decoded, consumed) = SchemaConfigValue::deserialize_from(&expected[..expected_len]).unwrap();
+            assert_eq!(consumed, expected_len);
+            assert_eq!(decoded.0, hash);
+        }
     }
 
     #[test]
