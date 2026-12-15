@@ -200,7 +200,7 @@ pub async fn initialize_keymap_and_storage<
 ) -> (KeyMap<'a>, Storage<F>) {
     // `mut` is only taken by the host build's keymap restore below.
     #[cfg_attr(not(feature = "host"), allow(unused_mut))]
-    let mut storage = Storage::new(flash, storage_config).await;
+    let mut storage = crate::poll_separately(core::pin::pin!(Storage::new(flash, storage_config))).await;
 
     #[cfg(feature = "host")]
     let keymap = KeyMap::new_from_storage(data, Some(&mut storage), behavior_config, positional_config).await;
