@@ -10,10 +10,10 @@ use rmk_types::protocol::rynk::{
 };
 
 use super::super::RynkService;
-use super::Handle;
+use super::{Handle, HandleSync};
 
-impl Handle<GetBehaviorConfig> for RynkService<'_> {
-    async fn handle(&self, _: ()) -> Result<BehaviorConfig, RynkError> {
+impl HandleSync<GetBehaviorConfig> for RynkService<'_> {
+    fn handle_sync(&self, _: ()) -> Result<BehaviorConfig, RynkError> {
         Ok(BehaviorConfig {
             combo_timeout_ms: self.ctx.combo_timeout().as_millis() as u16,
             oneshot_timeout_ms: self.ctx.one_shot_timeout().as_millis() as u16,
