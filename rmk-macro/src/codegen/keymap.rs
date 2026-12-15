@@ -39,12 +39,18 @@ pub(crate) fn expand_default_keymap(keymap: &Keymap, behavior: &Behavior) -> Tok
     );
 
     quote! {
+        const DEFAULT_KEYMAP_CONST: [[[::rmk::types::action::KeyAction; COL]; ROW]; NUM_LAYER] = [#(#layers), *];
+        pub static DEFAULT_KEYMAP: [[[::rmk::types::action::KeyAction; COL]; ROW]; NUM_LAYER] = DEFAULT_KEYMAP_CONST;
+
+        const DEFAULT_ENCODER_MAP_CONST: [[::rmk::types::action::EncoderAction; NUM_ENCODER]; NUM_LAYER] = [#(#encoder_map), *];
+        pub static DEFAULT_ENCODER_MAP: [[::rmk::types::action::EncoderAction; NUM_ENCODER]; NUM_LAYER] = DEFAULT_ENCODER_MAP_CONST;
+
         pub const fn get_default_keymap() -> [[[::rmk::types::action::KeyAction; COL]; ROW]; NUM_LAYER] {
-            [#(#layers), *]
+            DEFAULT_KEYMAP_CONST
         }
 
         pub const fn get_default_encoder_map() -> [[::rmk::types::action::EncoderAction; NUM_ENCODER]; NUM_LAYER] {
-            [#(#encoder_map), *]
+            DEFAULT_ENCODER_MAP_CONST
         }
     }
 }

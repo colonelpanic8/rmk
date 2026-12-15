@@ -157,22 +157,25 @@ fn expand_combos(
                 ::core::option::Option::Some(::embassy_time::Duration::from_millis(#millis));
         }
     });
-    let combos_def = combos.combos.iter().map(|combo| {
+    let combo_stmts = combos.combos.iter().enumerate().map(|(idx, combo)| {
         let actions = combo.actions.iter().map(|a| parse_key(a.to_owned(), profiles));
         let output = parse_key(combo.output.to_owned(), profiles);
         let layer = match combo.layer {
             Some(layer) => quote! { ::core::option::Option::Some(#layer) },
             None => quote! { ::core::option::Option::None },
         };
-        quote! { ::rmk::keyboard::combo::Combo::new(::rmk::keyboard::combo::ComboConfig::new([#(#actions),*], #output, #layer)) }
+        let combo_expr = quote! { ::rmk::keyboard::combo::Combo::new(::rmk::keyboard::combo::ComboConfig::new([#(#actions),*], #output, #layer)) };
+        quote! {
+            if let ::core::option::Option::Some(slot) = behavior_config.combo.combos.get_mut(#idx) {
+                *slot = ::core::option::Option::Some(#combo_expr);
+            }
+        }
     });
 
     quote! {
         #timeout
         #prior_idle_time
-        for (slot, combo) in behavior_config.combo.combos.iter_mut().zip([#(#combos_def),*]) {
-            *slot = ::core::option::Option::Some(combo);
-        }
+        #(#combo_stmts)*
     }
 }
 
@@ -303,7 +306,7 @@ fn expand_morses(
         }
     });
 
-    quote! { behavior_config.morse.morses.extend([#(#morses_def),*]); }
+    quote! { #( let _ = behavior_config.morse.morses.push(#morses_def); )* }
 }
 
 #[derive(PartialEq, Eq, Default)]
@@ -435,15 +438,16 @@ fn expand_forks(
                 }
             });
 
-            quote! { behavior_config.fork.forks.extend([#(#forks_def),*]); }
+            quote! { #( let _ = behavior_config.fork.forks.push(#forks_def); )* }
         }
         None => quote! {},
     }
 }
 
+/// Statements filling `behavior_config.auto_mouse_layer` in place.
 fn expand_auto_mouse_layer(auto_mouse_layer: &[AutoMouseLayer]) -> proc_macro2::TokenStream {
     if auto_mouse_layer.is_empty() {
-        return quote! { ::core::default::Default::default() };
+        return quote! {};
     }
     let entries = auto_mouse_layer.iter().map(|cfg| {
         let target_layer = cfg.target_layer;
@@ -478,7 +482,7 @@ fn expand_auto_mouse_layer(auto_mouse_layer: &[AutoMouseLayer]) -> proc_macro2::
         }
     });
     quote! {
-        ::rmk::heapless::Vec::from_iter([#(#entries),*])
+        #( let _ = behavior_config.auto_mouse_layer.push(#entries); )*
     }
 }
 
@@ -498,15 +502,15 @@ pub(crate) fn expand_behavior_config(behavior: &Behavior) -> proc_macro2::TokenS
     let morse = expand_morse(&behavior.morse);
     let auto_mouse_layer = expand_auto_mouse_layer(&behavior.auto_mouse_layer);
 
-    // Filled in place: a struct literal with `..Default::default()` builds the whole
-    // config, combo table included, as stack temporaries in the main task's poll frame.
+    // Filled in place: a struct literal with `..Default::default()` or array-backed
+    // `.extend([...])` builds multi-KB temporaries on the boot stack.
     quote! {
         let mut behavior_config = ::rmk::config::BehaviorConfig::default();
         behavior_config.tri_layer = #tri_layer;
         behavior_config.one_shot = #one_shot;
         behavior_config.one_shot_modifiers = #one_shot_modifiers;
         behavior_config.keyboard_macros = #macros;
-        behavior_config.auto_mouse_layer = #auto_mouse_layer;
+        #auto_mouse_layer
         #combos
         #forks
         #morse
