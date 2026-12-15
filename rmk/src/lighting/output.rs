@@ -79,29 +79,46 @@ impl<'a> ValidatedRouting<'a> {
             sink.begin_output(*output).map_err(RouteError::Sink)?;
             summary.outputs += 1;
 
-            for physical_index in 0..output.pixel_count {
-                let Some(route) = self.routing.routes.iter().find(|route| {
-                    route.node == output.node && route.output == output.id && route.physical_index == physical_index
-                }) else {
-                    // Validated sparse outputs may intentionally contain holes.
-                    continue;
-                };
-                let slot_index = route.slot.index();
-                let led = self
-                    .topology
-                    .led(route.slot)
-                    .expect("validated routes always reference a topology slot");
-                sink.write_pixel(RoutedPixel {
-                    slot: route.slot,
-                    led_id: led.id,
-                    node: output.node,
-                    output: output.id,
-                    physical_index,
-                    capabilities: output.capabilities,
-                    value: frame[slot_index],
-                })
-                .map_err(RouteError::Sink)?;
-                summary.pixels += 1;
+            // Map physical indices in bounded windows so arbitrary route orderings
+            // still visit in O(routes * ceil(pixels / WINDOW)) with a small stack footprint.
+            const WINDOW: usize = 32;
+            let total = output.pixel_count as usize;
+            let mut base = 0;
+            while base < total {
+                let window_len = (total - base).min(WINDOW);
+                let mut map = [u16::MAX; WINDOW];
+                for (route_idx, route) in self.routing.routes.iter().enumerate() {
+                    if route.node == output.node && route.output == output.id {
+                        let phys = route.physical_index as usize;
+                        if phys >= base && phys < base + window_len {
+                            map[phys - base] = route_idx as u16;
+                        }
+                    }
+                }
+                for (offset, &route_idx) in map[..window_len].iter().enumerate() {
+                    if route_idx == u16::MAX {
+                        // Validated sparse outputs may intentionally contain holes.
+                        continue;
+                    }
+                    let route = &self.routing.routes[route_idx as usize];
+                    let slot_index = route.slot.index();
+                    let led = self
+                        .topology
+                        .led(route.slot)
+                        .expect("validated routes always reference a topology slot");
+                    sink.write_pixel(RoutedPixel {
+                        slot: route.slot,
+                        led_id: led.id,
+                        node: output.node,
+                        output: output.id,
+                        physical_index: (base + offset) as u16,
+                        capabilities: output.capabilities,
+                        value: frame[slot_index],
+                    })
+                    .map_err(RouteError::Sink)?;
+                    summary.pixels += 1;
+                }
+                base += WINDOW;
             }
 
             sink.end_output(*output).map_err(RouteError::Sink)?;
@@ -247,7 +264,11 @@ impl Default for BrightnessTransform {
 
 impl OutputTransform<Rgb8> for BrightnessTransform {
     fn transform(&mut self, _slot: LedSlot, color: Rgb8) -> Rgb8 {
-        color.scale(self.level)
+        match self.level {
+            0 => Rgb8::BLACK,
+            u8::MAX => color,
+            level => color.scale(level),
+        }
     }
 
     fn next_change_ms(
@@ -579,5 +600,67 @@ mod tests {
         brightness.set_level(u8::MAX);
         assert_eq!(brightness.level(), u8::MAX);
         assert_eq!(brightness.transform(LedSlot(0), color), color);
+    }
+
+    #[test]
+    fn visit_slice_spans_multiple_windows_in_physical_order_with_sparse_holes() {
+        const COUNT: usize = 40;
+        let leds: [LedMetadata; COUNT] = core::array::from_fn(|i| LedMetadata {
+            id: LedId(i as u16),
+            key: None,
+            position: None,
+            zones: ZoneSpan::EMPTY,
+        });
+        // Reverse physical order and leave a sparse hole at physical_index 32 (window boundary).
+        let routes: [PhysicalRoute; COUNT] = core::array::from_fn(|i| {
+            let rev = COUNT - 1 - i;
+            let physical_index = if rev >= 32 { rev + 1 } else { rev } as u16;
+            PhysicalRoute {
+                slot: LedSlot::from_index(i),
+                node: LightingNodeId(0),
+                output: OutputId(0),
+                physical_index,
+            }
+        });
+        let outputs = [OutputMetadata {
+            node: LightingNodeId(0),
+            id: OutputId(0),
+            pixel_count: (COUNT + 1) as u16,
+            capabilities: RGB_ADDRESSABLE,
+            coverage: OutputCoverage::Sparse,
+        }];
+        let routing = ValidatedRouting::new(
+            LightingTopology {
+                matrix: MatrixSize { rows: 0, cols: 0 },
+                keys: &[],
+                physical_layout: PhysicalLayout::EMPTY,
+                leds: &leds,
+                zones: &[],
+                zone_memberships: &[],
+            },
+            LightingRouting {
+                outputs: &outputs,
+                routes: &routes,
+            },
+        )
+        .unwrap();
+        let frame: [u8; COUNT] = core::array::from_fn(|i| i as u8);
+        let mut sink = RecordingSink::default();
+        let summary = routing.visit_slice(&frame, OutputSelection::ALL, &mut sink).unwrap();
+        assert_eq!(
+            summary,
+            VisitSummary {
+                outputs: 1,
+                pixels: COUNT
+            }
+        );
+        assert_eq!(sink.pixels.len(), COUNT);
+        for (idx, pixel) in sink.pixels.iter().enumerate() {
+            let expected_phys = if idx >= 32 { idx + 1 } else { idx } as u16;
+            let expected_slot = COUNT - 1 - idx;
+            assert_eq!(pixel.physical_index, expected_phys);
+            assert_eq!(pixel.slot.index(), expected_slot);
+            assert_eq!(pixel.value, expected_slot as u8);
+        }
     }
 }

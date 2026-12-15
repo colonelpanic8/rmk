@@ -1,7 +1,9 @@
 #[allow(unused_imports)]
 use super::*;
 use crate::lighting::Rgb8;
-use crate::lighting::compositor::{Contribution, LightingSource, RenderInput as SourceRenderInput};
+use crate::lighting::compositor::{
+    Contribution, FrameTarget, LightingSource, RenderError, RenderInput as SourceRenderInput,
+};
 use crate::lighting::effect::{BuiltinEffect, LightingEffect};
 use crate::lighting::topology::LedSlot;
 
@@ -121,6 +123,20 @@ impl<Context, const N: usize> LightingSource<Rgb8, Context> for UniformBackgroun
 
     fn contribution(&mut self, _: usize, input: &SourceRenderInput<'_, Context>) -> Contribution<Rgb8> {
         Contribution::Opaque(self.effect().sample(input.now_ms))
+    }
+
+    fn validate_slots(&self, frame_len: usize, _: &SourceRenderInput<'_, Context>) -> Result<(), RenderError> {
+        if N > frame_len {
+            return Err(RenderError::SlotOutOfRange {
+                slot: LedSlot::from_index(frame_len),
+                frame_len,
+            });
+        }
+        Ok(())
+    }
+
+    fn render_into(&mut self, input: &SourceRenderInput<'_, Context>, target: &mut FrameTarget<'_, Rgb8>) {
+        target.fill_opaque(self.effect().sample(input.now_ms));
     }
 }
 

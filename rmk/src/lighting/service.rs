@@ -318,6 +318,11 @@ where
         self
     }
 
+    /// In-place equivalent of [`Self::with_present_interval`].
+    pub fn set_present_interval(&mut self, interval_ms: NonZeroU32) {
+        self.present_interval_ms = Some(interval_ms);
+    }
+
     pub const fn desired_power(&self) -> PowerState {
         self.desired_power
     }
@@ -399,7 +404,6 @@ where
     }
 
     /// Apply one mutation synchronously through the sole mutable owner.
-    #[inline(never)]
     pub fn handle_command(&mut self, now_ms: u64, command: E::Command) -> Result<E::Reply, E::Error> {
         let snapshot = self.provider.snapshot();
         let result = self.engine.handle_command(now_ms, command, &snapshot)?;
@@ -425,6 +429,7 @@ where
     ///
     /// Callers must report every non-`Wait` action through
     /// [`complete_output`](Self::complete_output) before polling again.
+    #[inline(never)]
     pub fn next_action(&mut self, now_ms: u64) -> Result<ServiceAction<'_, E::Frame>, ServiceError<E::Error>> {
         if let Some(operation) = self.in_flight {
             return Err(ServiceError::OperationInFlight(operation));

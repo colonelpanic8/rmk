@@ -1,4 +1,5 @@
-use core::num::NonZeroU32;
+use core::mem::MaybeUninit;
+use core::num::{NonZeroU32, NonZeroU64};
 
 use rmk_types::action::LightAction;
 
@@ -11,8 +12,8 @@ use crate::lighting::effect::BuiltinEffect;
 use crate::lighting::output::BrightnessTransform;
 use crate::lighting::service::{CommandResult, Invalidation, LightingEngine, RenderInput, RenderOutcome};
 use crate::lighting::source::{
-    BatteryStatusProvider, LayerPolicy, LayerScenes, LightingControls, OutputMode, OverlayUpdate, PoweredOnlyScope,
-    SceneCell, SparseScene, TtlOverlay,
+    BatteryStatusProvider, LayerPolicy, LayerScenes, LightingControls, OutputMode, OverlayError, OverlayUpdate,
+    PoweredOnlyScope, SceneCell, SparseScene, TtlOverlay,
 };
 use crate::lighting::topology::LedSlot;
 
@@ -65,25 +66,26 @@ pub struct StandardLightingEngine<
     const N: usize,
     const OVERLAY_CAP: usize,
     const SCENE_CAP: usize = 0,
+    const RULE_CAP: usize = 0,
 > {
     compositor: Compositor<Rgb8, N>,
     background: UniformBackground<N>,
     extension: Extension,
     layers: LayerScenes<'scenes, BuiltinEffect>,
     scenes: SceneTable<SCENE_CAP>,
-    runtime_conditional_scenes: RuntimeConditionalSceneTable<SCENE_CAP>,
+    runtime_conditional_scenes: RuntimeConditionalSceneTable<RULE_CAP>,
     battery_status: &'scenes dyn BatteryStatusProvider,
     overlay: TtlOverlay<BuiltinEffect, OVERLAY_CAP>,
     status: Status,
     animation_clock: AnimationClock,
-    scene_replace: Option<SceneReplace<SCENE_CAP>>,
+    scene_replace: SceneReplace<SCENE_CAP>,
     scene_next_transaction: u32,
-    scene_expired_transaction: Option<u32>,
-    scene_committed_transaction: Option<u32>,
-    runtime_conditional_scene_replace: Option<RuntimeConditionalSceneReplace<SCENE_CAP>>,
+    scene_expired_transaction: Option<NonZeroU32>,
+    scene_committed_transaction: Option<NonZeroU32>,
+    runtime_conditional_scene_replace: RuntimeConditionalSceneReplace<RULE_CAP>,
     runtime_conditional_scene_next_transaction: u32,
-    runtime_conditional_scene_expired_transaction: Option<u32>,
-    runtime_conditional_scene_committed_transaction: Option<u32>,
+    runtime_conditional_scene_expired_transaction: Option<NonZeroU32>,
+    runtime_conditional_scene_committed_transaction: Option<NonZeroU32>,
     revision: u32,
     controls: LightingControls,
     output_mode: OutputMode,
@@ -93,7 +95,7 @@ pub struct StandardLightingEngine<
     wake_held: u64,
     /// Released wake layers still rendering as active, until `linger_until_ms`.
     linger_layers: u64,
-    linger_until_ms: Option<u64>,
+    linger_until_ms: Option<NonZeroU64>,
     effective_output_enabled: bool,
     output_brightness: u8,
     /// Provenance of the frame currently on the LEDs.
@@ -104,50 +106,114 @@ pub struct StandardLightingEngine<
     rendered: PresentedFrame,
 }
 
-impl<'scenes, Extension, Status, const N: usize, const OVERLAY_CAP: usize, const SCENE_CAP: usize>
-    StandardLightingEngine<'scenes, Extension, Status, N, OVERLAY_CAP, SCENE_CAP>
+impl<
+    'scenes,
+    Extension,
+    Status,
+    const N: usize,
+    const OVERLAY_CAP: usize,
+    const SCENE_CAP: usize,
+    const RULE_CAP: usize,
+> StandardLightingEngine<'scenes, Extension, Status, N, OVERLAY_CAP, SCENE_CAP, RULE_CAP>
 {
+    /// Initialize an engine directly into uninitialized storage (such as
+    /// `StaticCell::uninit()`) without staging the full struct on the stack.
+    pub fn init_in_place<'a>(
+        dst: &'a mut MaybeUninit<Self>,
+        background: BackgroundState,
+        layers: LayerScenes<'scenes, BuiltinEffect>,
+        extension: Extension,
+        status: Status,
+    ) -> &'a mut Self {
+        let _exhaustive = |this: &Self| {
+            let Self {
+                compositor: _,
+                background: _,
+                extension: _,
+                layers: _,
+                scenes: _,
+                runtime_conditional_scenes: _,
+                battery_status: _,
+                overlay: _,
+                status: _,
+                animation_clock: _,
+                scene_replace: _,
+                scene_next_transaction: _,
+                scene_expired_transaction: _,
+                scene_committed_transaction: _,
+                runtime_conditional_scene_replace: _,
+                runtime_conditional_scene_next_transaction: _,
+                runtime_conditional_scene_expired_transaction: _,
+                runtime_conditional_scene_committed_transaction: _,
+                revision: _,
+                controls: _,
+                output_mode: _,
+                powered: _,
+                wake_active: _,
+                wake_held: _,
+                linger_layers: _,
+                linger_until_ms: _,
+                effective_output_enabled: _,
+                output_brightness: _,
+                presented: _,
+                rendered: _,
+            } = this;
+        };
+        let ptr = dst.as_mut_ptr();
+        unsafe {
+            Compositor::init_in_place(core::ptr::addr_of_mut!((*ptr).compositor), Rgb8::BLACK);
+            core::ptr::addr_of_mut!((*ptr).background).write(UniformBackground::new(background));
+            core::ptr::addr_of_mut!((*ptr).layers).write(layers);
+            SceneTable::init_empty_in_place(core::ptr::addr_of_mut!((*ptr).scenes));
+            RuntimeConditionalSceneTable::init_empty_in_place(core::ptr::addr_of_mut!(
+                (*ptr).runtime_conditional_scenes
+            ));
+            core::ptr::addr_of_mut!((*ptr).battery_status).write(&NO_BATTERY_STATUS);
+            TtlOverlay::init_empty_in_place(core::ptr::addr_of_mut!((*ptr).overlay));
+            core::ptr::addr_of_mut!((*ptr).animation_clock).write(AnimationClock::local());
+            SceneReplace::init_empty_in_place(core::ptr::addr_of_mut!((*ptr).scene_replace));
+            core::ptr::addr_of_mut!((*ptr).scene_next_transaction).write(1);
+            core::ptr::addr_of_mut!((*ptr).scene_expired_transaction).write(None);
+            core::ptr::addr_of_mut!((*ptr).scene_committed_transaction).write(None);
+            RuntimeConditionalSceneReplace::init_empty_in_place(core::ptr::addr_of_mut!(
+                (*ptr).runtime_conditional_scene_replace
+            ));
+            core::ptr::addr_of_mut!((*ptr).runtime_conditional_scene_next_transaction).write(1);
+            core::ptr::addr_of_mut!((*ptr).runtime_conditional_scene_expired_transaction).write(None);
+            core::ptr::addr_of_mut!((*ptr).runtime_conditional_scene_committed_transaction).write(None);
+            core::ptr::addr_of_mut!((*ptr).revision).write(0);
+            core::ptr::addr_of_mut!((*ptr).controls).write(LightingControls::default());
+            core::ptr::addr_of_mut!((*ptr).output_mode).write(OutputMode::AlwaysOn);
+            core::ptr::addr_of_mut!((*ptr).powered).write(false);
+            core::ptr::addr_of_mut!((*ptr).wake_active).write(false);
+            core::ptr::addr_of_mut!((*ptr).wake_held).write(0);
+            core::ptr::addr_of_mut!((*ptr).linger_layers).write(0);
+            core::ptr::addr_of_mut!((*ptr).linger_until_ms).write(None);
+            core::ptr::addr_of_mut!((*ptr).effective_output_enabled).write(true);
+            core::ptr::addr_of_mut!((*ptr).output_brightness).write(u8::MAX);
+            core::ptr::addr_of_mut!((*ptr).presented).write(None);
+            core::ptr::addr_of_mut!((*ptr).rendered).write(PresentedFrame {
+                revision: 0,
+                context: LightingContext::default(),
+            });
+            // Write generic owned fields last so no fallible work runs between
+            // moving them in and returning the initialized reference.
+            core::ptr::addr_of_mut!((*ptr).extension).write(extension);
+            core::ptr::addr_of_mut!((*ptr).status).write(status);
+            dst.assume_init_mut()
+        }
+    }
+
     pub fn new(
         background: BackgroundState,
         layers: LayerScenes<'scenes, BuiltinEffect>,
         extension: Extension,
         status: Status,
     ) -> Self {
-        Self {
-            compositor: Compositor::new(Rgb8::BLACK),
-            background: UniformBackground::new(background),
-            extension,
-            layers,
-            scenes: SceneTable::new(),
-            runtime_conditional_scenes: RuntimeConditionalSceneTable::new(),
-            battery_status: &NO_BATTERY_STATUS,
-            overlay: TtlOverlay::new(),
-            status,
-            animation_clock: AnimationClock::local(),
-            scene_replace: None,
-            scene_next_transaction: 1,
-            scene_expired_transaction: None,
-            scene_committed_transaction: None,
-            runtime_conditional_scene_replace: None,
-            runtime_conditional_scene_next_transaction: 1,
-            runtime_conditional_scene_expired_transaction: None,
-            runtime_conditional_scene_committed_transaction: None,
-            revision: 0,
-            controls: LightingControls::default(),
-            output_mode: OutputMode::AlwaysOn,
-            powered: false,
-            wake_active: false,
-            wake_held: 0,
-            linger_layers: 0,
-            linger_until_ms: None,
-            effective_output_enabled: true,
-            output_brightness: u8::MAX,
-            presented: None,
-            rendered: PresentedFrame {
-                revision: 0,
-                context: LightingContext::default(),
-            },
-        }
+        let mut slot = MaybeUninit::uninit();
+        Self::init_in_place(&mut slot, background, layers, extension, status);
+        // Safety: `init_in_place` initialized every field of `slot`.
+        unsafe { slot.assume_init() }
     }
 
     /// Install the board's declarative lighting controls before the engine is
@@ -159,10 +225,22 @@ impl<'scenes, Extension, Status, const N: usize, const OVERLAY_CAP: usize, const
         self
     }
 
+    /// In-place equivalent of [`Self::with_controls`].
+    pub fn set_controls(&mut self, controls: LightingControls) {
+        self.output_mode = controls.initial_output_mode;
+        self.effective_output_enabled = matches!(self.output_mode, OutputMode::AlwaysOn);
+        self.controls = controls;
+    }
+
     /// Supply live board battery state for runtime conditional predicates.
     pub const fn with_battery_status_provider(mut self, battery_status: &'scenes dyn BatteryStatusProvider) -> Self {
         self.battery_status = battery_status;
         self
+    }
+
+    /// In-place equivalent of [`Self::with_battery_status_provider`].
+    pub fn set_battery_status_provider(&mut self, battery_status: &'scenes dyn BatteryStatusProvider) {
+        self.battery_status = battery_status;
     }
 
     pub const fn output_mode(&self) -> OutputMode {
@@ -218,11 +296,15 @@ impl<'scenes, Extension, Status, const N: usize, const OVERLAY_CAP: usize, const
         SCENE_CAP
     }
 
+    pub const fn rule_capacity() -> usize {
+        RULE_CAP
+    }
+
     pub const fn scenes(&self) -> &SceneTable<SCENE_CAP> {
         &self.scenes
     }
 
-    pub const fn runtime_conditional_scenes(&self) -> &RuntimeConditionalSceneTable<SCENE_CAP> {
+    pub const fn runtime_conditional_scenes(&self) -> &RuntimeConditionalSceneTable<RULE_CAP> {
         &self.runtime_conditional_scenes
     }
 
@@ -345,13 +427,14 @@ impl<'scenes, Extension, Status, const N: usize, const OVERLAY_CAP: usize, const
         }
     }
 
-    fn replica_state<Context: LightingContextProvider>(
+    fn fill_replica_state<Context: LightingContextProvider>(
         &self,
         local_now_ms: u64,
         context: &Context,
-    ) -> Result<StandardReplicaState<OVERLAY_CAP, SCENE_CAP>, StandardError> {
+        replica: &mut StandardReplicaState<OVERLAY_CAP, SCENE_CAP, RULE_CAP>,
+    ) -> Result<(), StandardError> {
         let sample_time_ms = self.animation_clock.sample_time(local_now_ms);
-        let mut overlay = OverlayBatch::new();
+        replica.overlay.clear();
         for update in self.overlay.active_updates() {
             let ttl_ms = match update.expires_ms {
                 Some(expires_ms) if expires_ms > sample_time_ms => {
@@ -361,68 +444,86 @@ impl<'scenes, Extension, Status, const N: usize, const OVERLAY_CAP: usize, const
                 Some(_) => continue,
                 None => None,
             };
-            overlay.push(OverlayCell {
+            replica.overlay.push(OverlayCell {
                 slot: update.slot,
                 effect: update.effect,
                 ttl_ms,
             })?;
         }
-        Ok(StandardReplicaState {
-            revision: self.revision,
-            mutable: self.mutable_state(),
-            output_mode: self.output_mode,
-            wake_layers: self.controls.wake_layers,
-            overlay,
-            scenes: self.scenes,
-            runtime_conditional_scenes: self.runtime_conditional_scenes,
-            context: *context.lighting_context(),
-            sample_time_ms,
-            // Filled by handle_command, where the LightingSource bound is
-            // available on the Extension parameter.
-            extension: None,
-            extension_layers: None,
-            extension_params: None,
-            extension_overlay_params: None,
-        })
+        replica.revision = self.revision;
+        replica.mutable = self.mutable_state();
+        replica.output_mode = self.output_mode;
+        replica.wake_layers = self.controls.wake_layers;
+        replica.scenes.copy_from(&self.scenes);
+        replica
+            .runtime_conditional_scenes
+            .copy_from(&self.runtime_conditional_scenes);
+        replica.context = *context.lighting_context();
+        replica.sample_time_ms = sample_time_ms;
+        // Filled by export_replica_command, where the LightingSource bound is
+        // available on the Extension parameter.
+        replica.extension = None;
+        replica.extension_layers = None;
+        replica.extension_params = None;
+        replica.extension_overlay_params = None;
+        Ok(())
     }
 
-    fn replica_overlay(
-        replica: &StandardReplicaState<OVERLAY_CAP, SCENE_CAP>,
-    ) -> Result<TtlOverlay<BuiltinEffect, OVERLAY_CAP>, StandardError> {
-        let mut updates = [OverlayUpdate {
-            slot: LedSlot(0),
-            effect: BuiltinEffect::Solid { color: Rgb8::BLACK },
-            expires_ms: None,
-        }; OVERLAY_CAP];
-        for (target, cell) in updates.iter_mut().zip(replica.overlay.as_slice().iter().copied()) {
-            *target = OverlayUpdate {
-                slot: cell.slot,
-                effect: cell.effect,
-                expires_ms: cell
-                    .ttl_ms
-                    .and_then(|ttl| replica.sample_time_ms.checked_add(ttl.get() as u64)),
-            };
-            if cell.ttl_ms.is_some() && target.expires_ms.is_none() {
-                return Err(StandardError::DeadlineOverflow);
+    fn validate_overlay_batch(now_ms: u64, cells: &[OverlayCell]) -> Result<(), StandardError> {
+        for cell in cells {
+            Self::expires_at(now_ms, cell.ttl_ms)?;
+        }
+        if cells.len() > OVERLAY_CAP {
+            return Err(OverlayError::TooManyEntries {
+                supplied: cells.len(),
+                capacity: OVERLAY_CAP,
+            }
+            .into());
+        }
+        for (index, cell) in cells.iter().enumerate() {
+            if cells[..index].iter().any(|previous| previous.slot == cell.slot) {
+                return Err(OverlayError::DuplicateSlot { slot: cell.slot }.into());
             }
         }
-        let mut overlay = TtlOverlay::new();
-        overlay.replace(replica.sample_time_ms, &updates[..replica.overlay.as_slice().len()])?;
-        Ok(overlay)
+        Ok(())
     }
 
-    fn apply_replica(
+    fn populate_overlay_validated(&mut self, now_ms: u64, cells: &[OverlayCell]) {
+        self.overlay.clear();
+        for (index, cell) in cells.iter().copied().enumerate() {
+            let expires_ms = cell.ttl_ms.map(|ttl| now_ms + ttl.get() as u64);
+            if !expires_ms.is_some_and(|expires| expires <= now_ms) {
+                self.overlay.write_entry(
+                    index,
+                    OverlayUpdate {
+                        slot: cell.slot,
+                        effect: cell.effect,
+                        expires_ms,
+                    },
+                );
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn replace_overlay_batch(&mut self, now_ms: u64, cells: &[OverlayCell]) -> Result<(), StandardError> {
+        Self::validate_overlay_batch(now_ms, cells)?;
+        self.populate_overlay_validated(now_ms, cells);
+        Ok(())
+    }
+
+    fn apply_replica_in_place(
         &mut self,
         local_now_ms: u64,
-        replica: StandardReplicaState<OVERLAY_CAP, SCENE_CAP>,
-        overlay: TtlOverlay<BuiltinEffect, OVERLAY_CAP>,
+        replica: &StandardReplicaState<OVERLAY_CAP, SCENE_CAP, RULE_CAP>,
     ) {
-        self.overlay = overlay;
+        self.populate_overlay_validated(replica.sample_time_ms, replica.overlay.as_slice());
         self.set_mutable_state(replica.mutable);
         self.output_mode = replica.output_mode;
         self.controls.wake_layers = replica.wake_layers;
-        self.scenes = replica.scenes;
-        self.runtime_conditional_scenes = replica.runtime_conditional_scenes;
+        self.scenes.copy_from(&replica.scenes);
+        self.runtime_conditional_scenes
+            .copy_from(&replica.runtime_conditional_scenes);
         self.revision = replica.revision;
         self.animation_clock.anchor(local_now_ms, replica.sample_time_ms);
     }
@@ -454,21 +555,28 @@ impl<'scenes, Extension, Status, const N: usize, const OVERLAY_CAP: usize, const
     }
 
     fn expire_scene_replace(&mut self, now_ms: u64) {
-        if self
-            .scene_replace
-            .as_ref()
-            .is_some_and(|replace| now_ms.saturating_sub(replace.last_activity_ms) >= SCENE_TRANSACTION_TIMEOUT_MS)
-        {
-            self.scene_expired_transaction = self.scene_replace.as_ref().map(|replace| replace.id);
-            self.scene_replace = None;
+        let replace = &mut self.scene_replace;
+        if replace.open && now_ms.saturating_sub(replace.last_activity_ms) >= SCENE_TRANSACTION_TIMEOUT_MS {
+            replace.open = false;
+            self.scene_expired_transaction = NonZeroU32::new(replace.id);
         }
     }
 
     fn scene_transaction_error(&self, id: u32) -> StandardError {
-        if self.scene_expired_transaction == Some(id) {
+        if self.scene_expired_transaction.is_some_and(|expired| expired.get() == id) {
             StandardError::SceneTransactionExpired
         } else {
             StandardError::InvalidSceneTransaction
+        }
+    }
+
+    fn open_scene_replace(&mut self, transaction_id: u32) -> Result<&mut SceneReplace<SCENE_CAP>, StandardError> {
+        let error = self.scene_transaction_error(transaction_id);
+        let replace = &mut self.scene_replace;
+        if replace.open && replace.id == transaction_id {
+            Ok(replace)
+        } else {
+            Err(error)
         }
     }
 
@@ -479,7 +587,7 @@ impl<'scenes, Extension, Status, const N: usize, const OVERLAY_CAP: usize, const
         cell_count: u16,
     ) -> Result<u32, StandardError> {
         self.expire_scene_replace(now_ms);
-        if self.scene_replace.is_some() {
+        if self.scene_replace.open {
             return Err(StandardError::SceneTransactionBusy);
         }
         if cell_count as usize > SCENE_CAP {
@@ -488,14 +596,13 @@ impl<'scenes, Extension, Status, const N: usize, const OVERLAY_CAP: usize, const
         let id = self.scene_next_transaction;
         self.scene_next_transaction = self.scene_next_transaction.wrapping_add(1).max(1);
         self.scene_expired_transaction = None;
-        self.scene_replace = Some(SceneReplace {
-            id,
-            expected_revision,
-            expected_count: cell_count,
-            cells: [EMPTY_SCENE_CELL; SCENE_CAP],
-            len: 0,
-            last_activity_ms: now_ms,
-        });
+        let replace = &mut self.scene_replace;
+        replace.open = true;
+        replace.id = id;
+        replace.expected_revision = expected_revision;
+        replace.expected_count = cell_count;
+        replace.table.clear();
+        replace.last_activity_ms = now_ms;
         Ok(id)
     }
 
@@ -510,24 +617,21 @@ impl<'scenes, Extension, Status, const N: usize, const OVERLAY_CAP: usize, const
         for cell in cells.as_slice() {
             Self::check_scene_slot(cell.slot)?;
         }
-        let error = self.scene_transaction_error(transaction_id);
-        let replace = self
-            .scene_replace
-            .as_mut()
-            .filter(|replace| replace.id == transaction_id)
-            .ok_or(error)?;
-        if offset as usize != replace.len || replace.len + cells.as_slice().len() > replace.expected_count as usize {
+        let replace = self.open_scene_replace(transaction_id)?;
+        if offset as usize != replace.table.len()
+            || replace.table.len() + cells.as_slice().len() > replace.expected_count as usize
+        {
             return Err(StandardError::InvalidSceneRequest);
         }
         for cell in cells.as_slice() {
-            if replace.cells[..replace.len]
+            if replace
+                .table
                 .iter()
                 .any(|staged| staged.layer == cell.layer && staged.slot == cell.slot)
             {
                 return Err(StandardError::InvalidSceneRequest);
             }
-            replace.cells[replace.len] = *cell;
-            replace.len += 1;
+            replace.table.set(*cell)?;
         }
         replace.last_activity_ms = now_ms;
         Ok(())
@@ -538,64 +642,65 @@ impl<'scenes, Extension, Status, const N: usize, const OVERLAY_CAP: usize, const
     /// `changed == false` so a retried commit over a lossy link converges.
     fn commit_scene_replace(&mut self, now_ms: u64, transaction_id: u32) -> Result<bool, StandardError> {
         self.expire_scene_replace(now_ms);
-        if self.scene_committed_transaction == Some(transaction_id) && self.scene_replace.is_none() {
+        if self
+            .scene_committed_transaction
+            .is_some_and(|committed| committed.get() == transaction_id)
+            && !self.scene_replace.open
+        {
             return Ok(false);
         }
-        let error = self.scene_transaction_error(transaction_id);
-        let replace = self
-            .scene_replace
-            .as_ref()
-            .filter(|replace| replace.id == transaction_id)
-            .ok_or(error)?;
-        if replace.len != replace.expected_count as usize {
+        let replace = self.open_scene_replace(transaction_id)?;
+        if replace.table.len() != replace.expected_count as usize {
             return Err(StandardError::SceneTransactionIncomplete {
                 expected: replace.expected_count,
-                received: replace.len as u16,
+                received: replace.table.len() as u16,
             });
         }
-        self.check_revision(replace.expected_revision)?;
-        let replace = self.scene_replace.take().expect("checked above");
-        self.scenes.clear();
-        for cell in &replace.cells[..replace.len] {
-            self.scenes.set(*cell).expect("staged length is table-bounded");
-        }
-        self.scene_committed_transaction = Some(transaction_id);
+        self.check_revision(self.scene_replace.expected_revision)?;
+        // The layer policy is not part of a replacement.
+        self.scene_replace.table.set_policy(self.scenes.policy());
+        core::mem::swap(&mut self.scenes, &mut self.scene_replace.table);
+        self.scene_replace.open = false;
+        self.scene_committed_transaction = NonZeroU32::new(transaction_id);
         self.scene_expired_transaction = None;
         Ok(true)
     }
 
     fn abort_scene_replace(&mut self, now_ms: u64, transaction_id: u32) -> Result<(), StandardError> {
         self.expire_scene_replace(now_ms);
-        if self
-            .scene_replace
-            .as_ref()
-            .is_some_and(|replace| replace.id == transaction_id)
-        {
-            self.scene_replace = None;
-            return Ok(());
-        }
-        Err(self.scene_transaction_error(transaction_id))
+        self.open_scene_replace(transaction_id)?.open = false;
+        Ok(())
     }
 
     fn expire_runtime_conditional_scene_replace(&mut self, now_ms: u64) {
-        if self
-            .runtime_conditional_scene_replace
-            .as_ref()
-            .is_some_and(|replace| now_ms.saturating_sub(replace.last_activity_ms) >= SCENE_TRANSACTION_TIMEOUT_MS)
-        {
-            self.runtime_conditional_scene_expired_transaction = self
-                .runtime_conditional_scene_replace
-                .as_ref()
-                .map(|replace| replace.id);
-            self.runtime_conditional_scene_replace = None;
+        let replace = &mut self.runtime_conditional_scene_replace;
+        if replace.open && now_ms.saturating_sub(replace.last_activity_ms) >= SCENE_TRANSACTION_TIMEOUT_MS {
+            replace.open = false;
+            self.runtime_conditional_scene_expired_transaction = NonZeroU32::new(replace.id);
         }
     }
 
     fn runtime_conditional_scene_transaction_error(&self, id: u32) -> StandardError {
-        if self.runtime_conditional_scene_expired_transaction == Some(id) {
+        if self
+            .runtime_conditional_scene_expired_transaction
+            .is_some_and(|expired| expired.get() == id)
+        {
             StandardError::ConditionalSceneTransactionExpired
         } else {
             StandardError::InvalidConditionalSceneTransaction
+        }
+    }
+
+    fn open_runtime_conditional_scene_replace(
+        &mut self,
+        transaction_id: u32,
+    ) -> Result<&mut RuntimeConditionalSceneReplace<RULE_CAP>, StandardError> {
+        let error = self.runtime_conditional_scene_transaction_error(transaction_id);
+        let replace = &mut self.runtime_conditional_scene_replace;
+        if replace.open && replace.id == transaction_id {
+            Ok(replace)
+        } else {
+            Err(error)
         }
     }
 
@@ -606,23 +711,23 @@ impl<'scenes, Extension, Status, const N: usize, const OVERLAY_CAP: usize, const
         cell_count: u16,
     ) -> Result<u32, StandardError> {
         self.expire_runtime_conditional_scene_replace(now_ms);
-        if self.runtime_conditional_scene_replace.is_some() {
+        if self.runtime_conditional_scene_replace.open {
             return Err(StandardError::ConditionalSceneTransactionBusy);
         }
-        if cell_count as usize > SCENE_CAP {
-            return Err(StandardError::ConditionalSceneFull { capacity: SCENE_CAP });
+        if cell_count as usize > RULE_CAP {
+            return Err(StandardError::ConditionalSceneFull { capacity: RULE_CAP });
         }
         let id = self.runtime_conditional_scene_next_transaction;
         self.runtime_conditional_scene_next_transaction =
             self.runtime_conditional_scene_next_transaction.wrapping_add(1).max(1);
         self.runtime_conditional_scene_expired_transaction = None;
-        self.runtime_conditional_scene_replace = Some(RuntimeConditionalSceneReplace {
-            id,
-            expected_revision,
-            expected_count: cell_count,
-            table: RuntimeConditionalSceneTable::new(),
-            last_activity_ms: now_ms,
-        });
+        let replace = &mut self.runtime_conditional_scene_replace;
+        replace.open = true;
+        replace.id = id;
+        replace.expected_revision = expected_revision;
+        replace.expected_count = cell_count;
+        replace.table.clear();
+        replace.last_activity_ms = now_ms;
         Ok(id)
     }
 
@@ -637,12 +742,7 @@ impl<'scenes, Extension, Status, const N: usize, const OVERLAY_CAP: usize, const
         for cell in cells.as_slice() {
             Self::check_scene_slot(cell.slot)?;
         }
-        let error = self.runtime_conditional_scene_transaction_error(transaction_id);
-        let replace = self
-            .runtime_conditional_scene_replace
-            .as_mut()
-            .filter(|replace| replace.id == transaction_id)
-            .ok_or(error)?;
+        let replace = self.open_runtime_conditional_scene_replace(transaction_id)?;
         if offset as usize != replace.table.len()
             || replace.table.len() + cells.as_slice().len() > replace.expected_count as usize
         {
@@ -661,27 +761,27 @@ impl<'scenes, Extension, Status, const N: usize, const OVERLAY_CAP: usize, const
         transaction_id: u32,
     ) -> Result<bool, StandardError> {
         self.expire_runtime_conditional_scene_replace(now_ms);
-        if self.runtime_conditional_scene_committed_transaction == Some(transaction_id)
-            && self.runtime_conditional_scene_replace.is_none()
+        if self
+            .runtime_conditional_scene_committed_transaction
+            .is_some_and(|committed| committed.get() == transaction_id)
+            && !self.runtime_conditional_scene_replace.open
         {
             return Ok(false);
         }
-        let error = self.runtime_conditional_scene_transaction_error(transaction_id);
-        let replace = self
-            .runtime_conditional_scene_replace
-            .as_ref()
-            .filter(|replace| replace.id == transaction_id)
-            .ok_or(error)?;
+        let replace = self.open_runtime_conditional_scene_replace(transaction_id)?;
         if replace.table.len() != replace.expected_count as usize {
             return Err(StandardError::ConditionalSceneTransactionIncomplete {
                 expected: replace.expected_count,
                 received: replace.table.len() as u16,
             });
         }
-        self.check_revision(replace.expected_revision)?;
-        let replace = self.runtime_conditional_scene_replace.take().expect("checked above");
-        self.runtime_conditional_scenes = replace.table;
-        self.runtime_conditional_scene_committed_transaction = Some(transaction_id);
+        self.check_revision(self.runtime_conditional_scene_replace.expected_revision)?;
+        core::mem::swap(
+            &mut self.runtime_conditional_scenes,
+            &mut self.runtime_conditional_scene_replace.table,
+        );
+        self.runtime_conditional_scene_replace.open = false;
+        self.runtime_conditional_scene_committed_transaction = NonZeroU32::new(transaction_id);
         self.runtime_conditional_scene_expired_transaction = None;
         Ok(true)
     }
@@ -692,148 +792,153 @@ impl<'scenes, Extension, Status, const N: usize, const OVERLAY_CAP: usize, const
         transaction_id: u32,
     ) -> Result<(), StandardError> {
         self.expire_runtime_conditional_scene_replace(now_ms);
-        if self
-            .runtime_conditional_scene_replace
-            .as_ref()
-            .is_some_and(|replace| replace.id == transaction_id)
-        {
-            self.runtime_conditional_scene_replace = None;
-            return Ok(());
-        }
-        Err(self.runtime_conditional_scene_transaction_error(transaction_id))
+        self.open_runtime_conditional_scene_replace(transaction_id)?.open = false;
+        Ok(())
     }
 
-    // Replica snapshots are large; keep their temporaries out of ordinary command frames.
+    // Replica snapshots are large; write directly into static slot storage so
+    // no multi-KB snapshot temporary is placed on the stack.
     #[inline(never)]
     fn export_replica_command<Context>(
         &self,
         now_ms: u64,
         snapshot: &Context,
-        slot: &StandardReplicaSlot<OVERLAY_CAP, SCENE_CAP>,
+        slot: &StandardReplicaSlot<OVERLAY_CAP, SCENE_CAP, RULE_CAP>,
     ) -> Result<(), StandardError>
     where
         Context: LightingContextProvider,
         Extension: LightingSource<Rgb8, Context>,
     {
-        let mut replica = self.replica_state(now_ms, snapshot)?;
-        replica.extension = self.extension.extension_state();
-        replica.extension_layers = self.extension.extension_layer_state();
-        replica.extension_params = replica.extension.and_then(|state| {
-            // A source with no descriptor, an active effect the
-            // descriptor does not know, or an effect without
-            // parameters all export nothing to replicate.
-            let specs = extension_param_specs::<Rgb8, Context, _>(&self.extension, state.effect).ok()?;
-            let len = specs.len().min(EXTENSION_PARAM_CHUNK);
-            if len == 0 {
-                return None;
-            }
-            let mut values = [0u8; EXTENSION_PARAM_CHUNK];
-            for (value, (index, spec)) in values.iter_mut().zip(specs[..len].iter().enumerate()) {
-                *value = self
-                    .extension
-                    .extension_param(state.effect, index as u8)
-                    .unwrap_or(spec.default);
-            }
-            Some(ExtensionReplicaParams {
-                effect: state.effect,
-                len: len as u8,
-                values,
-            })
-        });
-        replica.extension_overlay_params =
-            replica
-                .extension_layers
-                .and_then(|layers| layers.overlay)
-                .and_then(|effect| {
-                    let specs = extension_param_specs::<Rgb8, Context, _>(&self.extension, effect).ok()?;
-                    let len = specs.len().min(EXTENSION_PARAM_CHUNK);
-                    if len == 0 {
-                        return None;
-                    }
-                    let mut values = [0u8; EXTENSION_PARAM_CHUNK];
-                    for (value, (index, spec)) in values.iter_mut().zip(specs[..len].iter().enumerate()) {
-                        *value = self
-                            .extension
-                            .extension_param(effect, index as u8)
-                            .unwrap_or(spec.default);
-                    }
-                    Some(ExtensionReplicaParams {
-                        effect,
-                        len: len as u8,
-                        values,
-                    })
-                });
-        slot.put(replica)?;
-        Ok(())
+        slot.try_put_with(|replica| {
+            self.fill_replica_state(now_ms, snapshot, replica)?;
+            replica.extension = self.extension.extension_state();
+            replica.extension_layers = self.extension.extension_layer_state();
+            replica.extension_params = replica.extension.and_then(|state| {
+                // A source with no descriptor, an active effect the
+                // descriptor does not know, or an effect without
+                // parameters all export nothing to replicate.
+                let specs = extension_param_specs::<Rgb8, Context, _>(&self.extension, state.effect).ok()?;
+                let len = specs.len().min(EXTENSION_PARAM_CHUNK);
+                if len == 0 {
+                    return None;
+                }
+                let mut values = [0u8; EXTENSION_PARAM_CHUNK];
+                for (value, (index, spec)) in values.iter_mut().zip(specs[..len].iter().enumerate()) {
+                    *value = self
+                        .extension
+                        .extension_param(state.effect, index as u8)
+                        .unwrap_or(spec.default);
+                }
+                Some(ExtensionReplicaParams {
+                    effect: state.effect,
+                    len: len as u8,
+                    values,
+                })
+            });
+            replica.extension_overlay_params =
+                replica
+                    .extension_layers
+                    .and_then(|layers| layers.overlay)
+                    .and_then(|effect| {
+                        let specs = extension_param_specs::<Rgb8, Context, _>(&self.extension, effect).ok()?;
+                        let len = specs.len().min(EXTENSION_PARAM_CHUNK);
+                        if len == 0 {
+                            return None;
+                        }
+                        let mut values = [0u8; EXTENSION_PARAM_CHUNK];
+                        for (value, (index, spec)) in values.iter_mut().zip(specs[..len].iter().enumerate()) {
+                            *value = self
+                                .extension
+                                .extension_param(effect, index as u8)
+                                .unwrap_or(spec.default);
+                        }
+                        Some(ExtensionReplicaParams {
+                            effect,
+                            len: len as u8,
+                            values,
+                        })
+                    });
+            Ok(())
+        })
     }
 
     #[inline(never)]
     fn apply_replica_command<Context>(
         &mut self,
         now_ms: u64,
-        slot: &StandardReplicaSlot<OVERLAY_CAP, SCENE_CAP>,
+        slot: &StandardReplicaSlot<OVERLAY_CAP, SCENE_CAP, RULE_CAP>,
     ) -> Result<(), StandardError>
     where
         Context: LightingContextProvider,
         Extension: LightingSource<Rgb8, Context>,
     {
-        let replica = slot.take()?;
-        let overlay = Self::replica_overlay(&replica)?;
-        // Parameter addresses and ranges are checked against the
-        // static descriptor before anything is applied, so a
-        // malformed snapshot cannot leave the selection updated and
-        // the tuning behind -- the same guarantee the overlay gets.
-        if let Some(params) = replica.extension_params {
-            for (index, value) in params.values().iter().copied().enumerate() {
-                check_extension_param::<Rgb8, Context, _>(&self.extension, params.effect, index as u8, value)?;
+        slot.try_take_with(|replica| {
+            Self::validate_overlay_batch(replica.sample_time_ms, replica.overlay.as_slice())?;
+            // Parameter addresses and ranges are checked against the
+            // static descriptor before anything is applied, so a
+            // malformed snapshot cannot leave the selection updated and
+            // the tuning behind -- the same guarantee the overlay gets.
+            if let Some(params) = replica.extension_params {
+                for (index, value) in params.values().iter().copied().enumerate() {
+                    check_extension_param::<Rgb8, Context, _>(&self.extension, params.effect, index as u8, value)?;
+                }
             }
-        }
-        if let Some(params) = replica.extension_overlay_params {
-            for (index, value) in params.values().iter().copied().enumerate() {
-                check_extension_param::<Rgb8, Context, _>(&self.extension, params.effect, index as u8, value)?;
+            if let Some(params) = replica.extension_overlay_params {
+                for (index, value) in params.values().iter().copied().enumerate() {
+                    check_extension_param::<Rgb8, Context, _>(&self.extension, params.effect, index as u8, value)?;
+                }
             }
-        }
-        match (replica.extension, self.extension.extension_state()) {
-            (None, None) => {}
-            (Some(extension), Some(_)) if self.extension.apply_extension_state(extension) => {}
-            _ => return Err(StandardError::ExtensionUnsupported),
-        }
-        match (replica.extension_layers, self.extension.extension_layer_state()) {
-            (None, None) => {}
-            (Some(layers), Some(_)) if self.extension.apply_extension_layer_state(layers) => {}
-            _ => return Err(StandardError::ExtensionUnsupported),
-        }
-        // Parameters follow the selection so the addressed effect is
-        // already active. Values go through the same validated path a
-        // host set uses; only the revision pin is skipped, matching
-        // how replica extension state is applied.
-        if let Some(params) = replica.extension_params {
-            for (index, value) in params.values().iter().copied().enumerate() {
-                apply_extension_param_checked::<Rgb8, Context, _>(
-                    &mut self.extension,
-                    params.effect,
-                    index as u8,
-                    value,
-                )?;
+            match (replica.extension, self.extension.extension_state()) {
+                (None, None) => {}
+                (Some(extension), Some(_)) if self.extension.apply_extension_state(extension) => {}
+                _ => return Err(StandardError::ExtensionUnsupported),
             }
-        }
-        if let Some(params) = replica.extension_overlay_params {
-            for (index, value) in params.values().iter().copied().enumerate() {
-                apply_extension_param_checked::<Rgb8, Context, _>(
-                    &mut self.extension,
-                    params.effect,
-                    index as u8,
-                    value,
-                )?;
+            match (replica.extension_layers, self.extension.extension_layer_state()) {
+                (None, None) => {}
+                (Some(layers), Some(_)) if self.extension.apply_extension_layer_state(layers) => {}
+                _ => return Err(StandardError::ExtensionUnsupported),
             }
-        }
-        self.apply_replica(now_ms, replica, overlay);
-        Ok(())
+            // Parameters follow the selection so the addressed effect is
+            // already active. Values go through the same validated path a
+            // host set uses; only the revision pin is skipped, matching
+            // how replica extension state is applied.
+            if let Some(params) = replica.extension_params {
+                for (index, value) in params.values().iter().copied().enumerate() {
+                    apply_extension_param_checked::<Rgb8, Context, _>(
+                        &mut self.extension,
+                        params.effect,
+                        index as u8,
+                        value,
+                    )?;
+                }
+            }
+            if let Some(params) = replica.extension_overlay_params {
+                for (index, value) in params.values().iter().copied().enumerate() {
+                    apply_extension_param_checked::<Rgb8, Context, _>(
+                        &mut self.extension,
+                        params.effect,
+                        index as u8,
+                        value,
+                    )?;
+                }
+            }
+            self.apply_replica_in_place(now_ms, replica);
+            Ok(())
+        })?
+        .ok_or(StandardError::ReplicaSlot(ReplicaSlotError::Empty))
     }
 }
 
-impl<'scenes, Context, Extension, Status, const N: usize, const OVERLAY_CAP: usize, const SCENE_CAP: usize>
-    LightingEngine<Context> for StandardLightingEngine<'scenes, Extension, Status, N, OVERLAY_CAP, SCENE_CAP>
+impl<
+    'scenes,
+    Context,
+    Extension,
+    Status,
+    const N: usize,
+    const OVERLAY_CAP: usize,
+    const SCENE_CAP: usize,
+    const RULE_CAP: usize,
+> LightingEngine<Context> for StandardLightingEngine<'scenes, Extension, Status, N, OVERLAY_CAP, SCENE_CAP, RULE_CAP>
 where
     Context: LightingContextProvider,
     Extension: LightingSource<Rgb8, Context>,
@@ -841,7 +946,7 @@ where
 {
     type Frame = LogicalFrame<Rgb8, N>;
     type Input = StandardInput;
-    type Command = StandardCommand<OVERLAY_CAP, SCENE_CAP>;
+    type Command = StandardCommand<OVERLAY_CAP, SCENE_CAP, RULE_CAP>;
     type Reply = StandardReply;
     type Error = StandardError;
 
@@ -1130,16 +1235,7 @@ where
                 )
             }
             StandardCommand::ReplaceOverlay(batch) => {
-                let mut updates = [OverlayUpdate {
-                    slot: LedSlot(0),
-                    effect: BuiltinEffect::Solid { color: Rgb8::BLACK },
-                    expires_ms: None,
-                }; OVERLAY_CAP];
-                for (target, cell) in updates.iter_mut().zip(batch.as_slice().iter().copied()) {
-                    *target = Self::overlay_update(effect_now_ms, cell)?;
-                }
-                self.overlay
-                    .replace(effect_now_ms, &updates[..batch.as_slice().len()])?;
+                self.replace_overlay_batch(effect_now_ms, batch.as_slice())?;
                 (Invalidation::Render, true)
             }
             StandardCommand::ReplaceOverlayIfRevision {
@@ -1147,16 +1243,7 @@ where
                 batch,
             } => {
                 self.check_revision(expected_revision)?;
-                let mut updates = [OverlayUpdate {
-                    slot: LedSlot(0),
-                    effect: BuiltinEffect::Solid { color: Rgb8::BLACK },
-                    expires_ms: None,
-                }; OVERLAY_CAP];
-                for (target, cell) in updates.iter_mut().zip(batch.as_slice().iter().copied()) {
-                    *target = Self::overlay_update(effect_now_ms, cell)?;
-                }
-                self.overlay
-                    .replace(effect_now_ms, &updates[..batch.as_slice().len()])?;
+                self.replace_overlay_batch(effect_now_ms, batch.as_slice())?;
                 (Invalidation::Render, true)
             }
             StandardCommand::ExportReplica(slot) => {
@@ -1319,13 +1406,17 @@ where
         let released = self.wake_held & !held;
         self.wake_held = held;
         self.linger_layers &= !held;
-        if self.linger_layers == 0 || self.linger_until_ms.is_some_and(|until| effect_now_ms >= until) {
+        if self.linger_layers == 0
+            || self
+                .linger_until_ms
+                .is_some_and(|until| effect_now_ms >= until.get())
+        {
             self.linger_layers = 0;
             self.linger_until_ms = None;
         }
         if released != 0 && self.controls.wake_linger_ms > 0 {
             self.linger_layers |= released;
-            self.linger_until_ms = Some(effect_now_ms.saturating_add(self.controls.wake_linger_ms as u64));
+            self.linger_until_ms = NonZeroU64::new(effect_now_ms.saturating_add(self.controls.wake_linger_ms as u64));
         }
         let lingered = (self.linger_layers != 0).then(|| {
             let layers = context.layers;
@@ -1406,11 +1497,13 @@ where
         // Status band, after the compiled rules: a runtime conditional cell is
         // the host's replacement for a compiled one, so it must reach the same
         // altitude and win on the slots the two share.
-        let mut runtime_conditional_source = RuntimeConditionalSource {
-            table: runtime_conditional_scenes,
-            batteries: *battery_status,
-        };
-        transaction.apply(priority::STATUS, &mut runtime_conditional_source)?;
+        if !runtime_conditional_scenes.is_empty() {
+            let mut runtime_conditional_source = RuntimeConditionalSource {
+                table: runtime_conditional_scenes,
+                batteries: *battery_status,
+            };
+            transaction.apply(priority::STATUS, &mut runtime_conditional_source)?;
+        }
         if wake_active && let Some(indicator_cell) = indicator_cell.as_ref() {
             let mut indicator = SparseScene {
                 cells: core::slice::from_ref(indicator_cell),
@@ -1423,7 +1516,7 @@ where
             0
         });
         let result = transaction.finish_with(&mut transform);
-        let next_wake_ms = match (result.next_wake_ms, *linger_until_ms) {
+        let next_wake_ms = match (result.next_wake_ms, linger_until_ms.map(NonZeroU64::get)) {
             (Some(deadline), Some(until)) => Some(deadline.min(until)),
             (deadline, until) => deadline.or(until),
         };
