@@ -1925,10 +1925,12 @@ impl Handle<GetLightingProgramChunk> for RynkService<'_> {
             if req.offset > total {
                 return Err(LightingError::InvalidRequest);
             }
-            let mut buffer = [0u8; LIGHTING_PROGRAM_CHUNK];
-            let copied = store.read(req.offset, &mut buffer).min(LIGHTING_PROGRAM_CHUNK);
-            let mut bytes = Vec::new();
-            let _ = bytes.extend_from_slice(&buffer[..copied]);
+            let mut bytes = Vec::<u8, LIGHTING_PROGRAM_CHUNK>::new();
+            bytes
+                .resize_default(LIGHTING_PROGRAM_CHUNK)
+                .expect("capacity matches");
+            let copied = store.read(req.offset, &mut bytes).min(LIGHTING_PROGRAM_CHUNK);
+            bytes.truncate(copied);
             Ok(LightingProgramChunk {
                 offset: req.offset,
                 total,
