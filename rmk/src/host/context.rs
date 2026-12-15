@@ -97,23 +97,34 @@ impl<'a> KeyboardContext<'a> {
     /// host resends the whole page, which rewrites them unchanged. More items
     /// than the queue holds can never fit at once and stream in unbounded, so
     /// hosts that page by payload size alone still work.
-    pub async fn persist_bounded<T>(&self, count: usize, persist: impl Future<Output = T>) -> Option<T> {
-        #[cfg(feature = "storage")]
-        {
-            let deadline = embassy_time::Instant::now() + PERSIST_ROOM_WAIT;
-            loop {
-                match persist_room(count, storage::free_capacity(), crate::FLASH_CHANNEL_SIZE) {
-                    PersistRoom::Fits => return embassy_time::with_deadline(deadline, persist).await.ok(),
-                    PersistRoom::Oversize => return Some(persist.await),
-                    PersistRoom::Wait if embassy_time::Instant::now() >= deadline => return None,
-                    PersistRoom::Wait => embassy_time::Timer::after(PERSIST_ROOM_POLL).await,
+    #[allow(clippy::manual_async_fn)]
+    pub fn persist_bounded<T>(&self, count: usize, mut persist: impl Future<Output = T>) -> impl Future<Output = Option<T>> {
+        async move {
+            #[cfg(feature = "storage")]
+            {
+                let deadline = embassy_time::Instant::now() + PERSIST_ROOM_WAIT;
+                // Pinned in place so `with_deadline` borrows `Pin<&mut F>` instead of
+                // moving a second copy of `persist` into `TimeoutFuture`.
+                // SAFETY: shadowed immediately, so `persist` is never moved again.
+                let mut persist = unsafe { core::pin::Pin::new_unchecked(&mut persist) };
+                loop {
+                    match persist_room(count, storage::free_capacity(), crate::FLASH_CHANNEL_SIZE) {
+                        PersistRoom::Fits => {
+                            return embassy_time::with_deadline(deadline, persist.as_mut()).await.ok();
+                        }
+                        PersistRoom::Oversize => return Some(persist.as_mut().await),
+                        PersistRoom::Wait if embassy_time::Instant::now() >= deadline => return None,
+                        PersistRoom::Wait => embassy_time::Timer::after(PERSIST_ROOM_POLL).await,
+                    }
                 }
             }
-        }
-        #[cfg(not(feature = "storage"))]
-        {
-            let _ = count;
-            Some(persist.await)
+            #[cfg(not(feature = "storage"))]
+            {
+                let _ = count;
+                // SAFETY: shadowed immediately, so `persist` is never moved again.
+                let persist = unsafe { core::pin::Pin::new_unchecked(&mut persist) };
+                Some(persist.await)
+            }
         }
     }
 
