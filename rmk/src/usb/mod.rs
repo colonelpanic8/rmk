@@ -193,9 +193,17 @@ const DEFAULT_CONFIG_DESC_SIZE: usize = if cfg!(any(
     128
 };
 
+fn init_zeroed_buf<const N: usize>(slot: &'static mut core::mem::MaybeUninit<[u8; N]>) -> &'static mut [u8] {
+    // SAFETY: Any all-zero byte pattern is a valid `[u8; N]`.
+    unsafe {
+        slot.as_mut_ptr().write_bytes(0, 1);
+        &mut slot.assume_init_mut()[..]
+    }
+}
+
 fn default_config_descriptor() -> &'static mut [u8] {
     static CONFIG_DESC: StaticCell<[u8; DEFAULT_CONFIG_DESC_SIZE]> = StaticCell::new();
-    &mut CONFIG_DESC.init([0; DEFAULT_CONFIG_DESC_SIZE])[..]
+    init_zeroed_buf(CONFIG_DESC.uninit())
 }
 
 pub(crate) fn new_usb_builder<'d, D: Driver<'d>>(
@@ -243,9 +251,9 @@ pub(crate) fn new_usb_builder<'d, D: Driver<'d>>(
         driver,
         usb_config,
         config_descriptor,
-        &mut BOS_DESC.init([0; BOS_BUF_SIZE])[..],
-        &mut MSOS_DESC.init([0; MSOS_BUF_SIZE])[..],
-        &mut CONTROL_BUF.init([0; CONTROL_BUF_SIZE])[..],
+        init_zeroed_buf(BOS_DESC.uninit()),
+        init_zeroed_buf(MSOS_DESC.uninit()),
+        init_zeroed_buf(CONTROL_BUF.uninit()),
     );
 
     static device_handler: StaticCell<UsbDeviceHandler> = StaticCell::new();
@@ -312,7 +320,7 @@ impl<'a, D: Driver<'static>> UsbTransport<'a, D> {
         UsbTransportBuilder::new(
             driver,
             device_config,
-            &mut CONFIG_DESC.init([0; SIZE])[..],
+            init_zeroed_buf(CONFIG_DESC.uninit()),
             #[cfg(feature = "dfu_split")]
             crate::NUM_SPLIT_PERIPHERALS,
         )
