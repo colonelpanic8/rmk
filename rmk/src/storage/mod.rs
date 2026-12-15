@@ -81,10 +81,10 @@ fn request(mut message: FlashOperationMessage) -> impl Future<Output = Result<Op
 }
 
 /// Write `item`, resolving once it has landed on flash.
-#[allow(clippy::manual_async_fn)]
+/// Uses `FutureExt::map` instead of an `async move` wrapper so the inner
+/// `request` future is not duplicated in the state machine.
 pub(crate) fn store(item: StorageItem) -> impl Future<Output = Result<(), ()>> {
-    let fut = request(FlashOperationMessage::Store(item));
-    async move { fut.await.map(|_| ()) }
+    futures::FutureExt::map(request(FlashOperationMessage::Store(item)), |result| result.map(|_| ()))
 }
 
 /// Write `item` without waiting for the result.
@@ -107,10 +107,10 @@ pub(crate) fn store_unchecked_with<T>(val: T, build: fn(T) -> StorageItem) -> im
 }
 
 /// Read a stored item.
-#[allow(clippy::manual_async_fn)]
 pub(crate) fn read(key: StorageKey) -> impl Future<Output = Result<Option<StorageValue>, ()>> {
-    let fut = request(FlashOperationMessage::Read(key));
-    async move { fut.await.map(|value| value.map(ReadValue::into_storage)) }
+    futures::FutureExt::map(request(FlashOperationMessage::Read(key)), |result| {
+        result.map(|value| value.map(ReadValue::into_storage))
+    })
 }
 
 /// Erase everything and reboot. Fire and forget.
