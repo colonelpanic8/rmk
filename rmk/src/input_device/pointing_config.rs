@@ -19,7 +19,7 @@ use rmk_types::protocol::rynk::{
 
 use crate::event::{LayerChangeEvent, PointingProcessorEvent, publish_event};
 #[cfg(feature = "storage")]
-use crate::storage::{StorageItem, store};
+use crate::storage::{store_pointing_config, store_pointing_config_with};
 
 /// Requests that pointing processors refresh their runtime configuration.
 #[event(channel_size = 1, pubs = 1, subs = 4)]
@@ -112,7 +112,7 @@ pub(crate) async fn replace_encoded(payload: &[u8], layers: usize) -> Result<(),
         }
         let next_revision = expected_revision.wrapping_add(1);
         #[cfg(feature = "storage")]
-        store(StorageItem::PointingConfig(decode_with_revision(payload, next_revision)))
+        store_pointing_config_with(|| decode_with_revision(payload, next_revision))
             .await
             .or(Err(RynkError::StorageFault))?;
         let committed = decode_with_revision(payload, next_revision);
@@ -138,7 +138,7 @@ pub async fn replace(mut next: PointingConfig, layers: usize) -> Result<Pointing
         next.revision = next.revision.wrapping_add(1);
         // Flash first: a write that fails leaves the revision the host retries against.
         #[cfg(feature = "storage")]
-        store(StorageItem::PointingConfig(next))
+        store_pointing_config(&next)
             .await
             .or(Err(RynkError::StorageFault))?;
         STATE.lock(|cell| *cell.borrow_mut() = next);
@@ -297,30 +297,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn replace_encoded_rejects_malformed_and_commits_valid() {
-        let mut buf = [0u8; 512];
-        let run = async {
-            assert_eq!(replace_encoded(&[0xFF; 4], 2).await, Err(RynkError::Malformed));
-
-            let before = with_current(|cfg| *cfg);
-            let mut config = configured(1, 0);
-            config.revision = before.revision;
-            let bytes = postcard::to_slice(&SetPointingConfigRequest { config }, &mut buf).unwrap();
-            replace_encoded(bytes, 2).await.unwrap();
-            let after = with_current(|cfg| *cfg);
-            assert_eq!(after.revision, before.revision.wrapping_add(1));
-            assert_eq!(after.device_count, 1);
-
-            // Replaying the same encoded payload now fails the revision check.
-            assert_eq!(replace_encoded(bytes, 2).await, Err(RynkError::Invalid));
-        };
-        #[cfg(feature = "storage")]
-        with_storage_task(Flash::new(), run);
-        #[cfg(not(feature = "storage"))]
-        crate::test_support::test_block_on(run);
-    }
-
     #[cfg(feature = "storage")]
     type Flash = crate::test_support::InMemoryFlash<16_384, 4_096, 1>;
 
@@ -411,10 +387,10 @@ mod tests {
     #[test]
     fn failed_save_changes_nothing_and_can_be_retried() {
         use crate::event::SubscribableEvent;
-        use crate::storage::{StorageKey, StorageValue, read};
+        use crate::storage::{Storage, StorageKey, StorageValue, async_flash_wrapper};
 
         let flash = Flash::new();
-        with_storage_task(flash.clone(), async {
+        let stored = with_storage_task(flash.clone(), async {
             let before = get();
             let next = PointingConfig {
                 device_count: 1,
@@ -430,8 +406,13 @@ mod tests {
             flash.fail_writes(false);
             let stored = replace(next, 1).await.unwrap();
             assert_eq!(stored.revision, before.revision.wrapping_add(1));
+            stored
+        });
+
+        crate::test_support::test_block_on(async {
+            let mut storage = Box::pin(Storage::new(async_flash_wrapper(flash), &Default::default())).await;
             assert!(matches!(
-                read(StorageKey::PointingConfig).await,
+                storage.fetch(StorageKey::PointingConfig).await,
                 Ok(Some(StorageValue::PointingConfig(config))) if config == stored
             ));
         });

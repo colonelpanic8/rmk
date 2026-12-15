@@ -267,7 +267,7 @@ pub(crate) async fn set_preferred(preferred: ConnectionType) {
     set_preferred_connection(preferred);
     info!("Switching preferred transport to: {:?}", preferred);
     #[cfg(feature = "storage")]
-    crate::storage::store_unchecked(crate::storage::StorageItem::ConnectionType(preferred)).await;
+    crate::storage::store_unchecked_with(preferred, crate::storage::StorageItem::ConnectionType).await;
 }
 
 /// Restore the persisted preferred connection at startup.

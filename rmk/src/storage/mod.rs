@@ -1,7 +1,11 @@
+#[cfg(feature = "rynk")]
+use core::cell::RefCell;
 use core::fmt::Debug;
 use core::future::{Future, poll_fn};
 
 use embassy_embedded_hal::adapter::BlockingAsync;
+#[cfg(feature = "rynk")]
+use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::channel::{Channel, TrySendError};
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
@@ -65,6 +69,9 @@ pub const LIGHTING_RULE_SHARD_BYTES: usize = 192;
 pub(crate) enum FlashOperationMessage {
     /// Save a [`StorageItem`] to the storage.
     Store(StorageItem),
+    /// Save the staged [`PointingConfig`] without carrying 324 bytes in [`FLASH_CHANNEL`].
+    #[cfg(feature = "rynk")]
+    StorePointingConfig,
     /// Read a stored value by [`StorageKey`].
     Read(StorageKey),
     /// Fully erase and reset the storage.
@@ -80,11 +87,6 @@ pub(crate) enum FlashOperationMessage {
     /// authoritative cell count and layer policy.
     #[cfg(all(feature = "lighting", feature = "rynk"))]
     LightingSceneCommit { len: u16, policy: LightingLayerPolicy },
-    #[cfg(all(feature = "lighting", feature = "rynk"))]
-    LightingRuntimeConditionalSceneShard {
-        index: u8,
-        cells: heapless::Vec<LightingAdvancedConditionalSceneCell, LIGHTING_ADVANCED_CONDITIONAL_SCENE_CHUNK_SIZE>,
-    },
     #[cfg(all(feature = "lighting", feature = "rynk"))]
     LightingRuntimeConditionalSceneCommit { len: u16 },
     #[cfg(all(feature = "lighting", feature = "rynk"))]
@@ -116,6 +118,14 @@ static REQUEST_ID: Mutex<crate::RawMutex, u8> = Mutex::new(0);
 /// Storage's reply of a request, `(request id, reply)`.
 static REPLY: Signal<crate::RawMutex, (u8, Result<Option<ReadValue>, ()>)> = Signal::new();
 
+/// Staged pointing configuration waiting for `Storage::run` to write it, kept out of
+/// [`FLASH_CHANNEL`] so every channel slot does not grow to 324 bytes.
+#[cfg(feature = "rynk")]
+static STAGED_POINTING_CONFIG: BlockingMutex<crate::RawMutex, RefCell<Option<PointingConfig>>> =
+    BlockingMutex::new(RefCell::new(None));
+#[cfg(feature = "rynk")]
+static POINTING_CONFIG_CONSUMED: Signal<crate::RawMutex, ()> = Signal::new();
+
 /// Send `message` to the storage task and wait for its reply.
 /// Not an `async fn`, and no `send` future: either would hold a second copy of `message`.
 #[allow(clippy::manual_async_fn)]
@@ -145,6 +155,43 @@ fn request(mut message: FlashOperationMessage) -> impl Future<Output = Result<Op
 /// `request` future is not duplicated in the state machine.
 pub(crate) fn store(item: StorageItem) -> impl Future<Output = Result<(), ()>> {
     futures::FutureExt::map(request(FlashOperationMessage::Store(item)), |result| result.map(|_| ()))
+}
+
+/// Write `config` via the dedicated staged slot, keeping [`PointingConfig`] out of [`FLASH_CHANNEL`].
+#[cfg(feature = "rynk")]
+pub(crate) async fn store_pointing_config(config: &PointingConfig) -> Result<(), ()> {
+    store_pointing_config_with(|| *config).await
+}
+
+/// Write a [`PointingConfig`] produced by `stage` only when ready to enqueue, so callers
+/// that can materialize it on demand (e.g. from the Rynk request buffer) keep zero copies
+/// of the 324-byte table across `.await` points.
+#[cfg(feature = "rynk")]
+pub(crate) async fn store_pointing_config_with(stage: impl Fn() -> PointingConfig) -> Result<(), ()> {
+    let mut id = REQUEST_ID.lock().await;
+    // If a prior caller was cancelled after queuing `StorePointingConfig`, wait until the
+    // storage task drains that staged config before staging ours.
+    while STAGED_POINTING_CONFIG.lock(|cell| cell.borrow().is_some()) {
+        POINTING_CONFIG_CONSUMED.wait().await;
+    }
+    *id = id.wrapping_add(1);
+    loop {
+        poll_fn(|cx| FLASH_CHANNEL.poll_ready_to_send(cx)).await;
+        POINTING_CONFIG_CONSUMED.reset();
+        STAGED_POINTING_CONFIG.lock(|cell| *cell.borrow_mut() = Some(stage()));
+        match FLASH_CHANNEL.try_send((FlashOperationMessage::StorePointingConfig, Some(*id))) {
+            Ok(()) => break,
+            Err(TrySendError::Full(_)) => {
+                STAGED_POINTING_CONFIG.lock(|cell| *cell.borrow_mut() = None);
+            }
+        }
+    }
+    loop {
+        let (replied, reply) = REPLY.wait().await;
+        if replied == *id {
+            return reply.map(|_| ());
+        }
+    }
 }
 
 /// Write `item` without waiting for the result.
@@ -404,9 +451,6 @@ pub(crate) enum StorageItem {
     MorseHoldTriggerPositions(HoldTriggerPositions),
     // Input method `Action::Unicode` types codepoints through
     UnicodeMode(UnicodeMode),
-    /// Every pointing device's behavior, replaced as one unit.
-    #[cfg(feature = "rynk")]
-    PointingConfig(PointingConfig),
     #[cfg(feature = "host")]
     MorseProfile {
         idx: u8,
@@ -551,8 +595,6 @@ impl StorageItem {
                 StorageValue::MorseHoldTriggerPositions(v),
             ),
             Self::UnicodeMode(v) => (StorageKey::UnicodeMode, StorageValue::UnicodeMode(v)),
-            #[cfg(feature = "rynk")]
-            Self::PointingConfig(v) => (StorageKey::PointingConfig, StorageValue::PointingConfig(v)),
             #[cfg(feature = "host")]
             Self::MorseProfile { idx, profile } => (StorageKey::MorseProfile(idx), StorageValue::MorseProfile(profile)),
             #[cfg(feature = "host")]
@@ -697,6 +739,142 @@ pub(crate) enum StorageValue {
 }
 
 impl<'a> PostcardValue<'a> for StorageValue {}
+
+/// Wire-compatible proxy for `StorageValue::StorageConfig(u32)` (variant tag 0) so
+/// `Storage::new` does not hold a full `StorageValue` across `.await` points.
+struct SchemaConfigValue(u32);
+
+impl<'a> MapValue<'a> for SchemaConfigValue {
+    fn serialize_into(&self, buffer: &mut [u8]) -> Result<usize, SerializationError> {
+        if buffer.is_empty() {
+            return Err(SerializationError::BufferTooSmall);
+        }
+        buffer[0] = 0;
+        let used = postcard::to_slice(&self.0, &mut buffer[1..])
+            .map(|slice| slice.len())
+            .map_err(SerializationError::from)?;
+        Ok(1 + used)
+    }
+
+    fn deserialize_from(buffer: &'a [u8]) -> Result<(Self, usize), SerializationError> {
+        let (&tag, rest) = buffer.split_first().ok_or(SerializationError::InvalidFormat)?;
+        if tag != 0 {
+            return Err(SerializationError::InvalidFormat);
+        }
+        let (hash, tail): (u32, &[u8]) = postcard::take_from_bytes(rest).map_err(SerializationError::from)?;
+        Ok((Self(hash), buffer.len() - tail.len()))
+    }
+}
+
+/// Pre-encoded storage value bytes so shard writers can store an empty legacy shard
+/// without keeping a full [`StorageValue`] live across `.await` alongside the incoming shard.
+#[cfg(all(feature = "lighting", feature = "rynk"))]
+struct RawValueBytes<const N: usize> {
+    bytes: [u8; N],
+    len: u8,
+}
+
+#[cfg(all(feature = "lighting", feature = "rynk"))]
+impl<const N: usize> RawValueBytes<N> {
+    fn encode(value: &StorageValue) -> Self {
+        let mut bytes = [0u8; N];
+        let len = MapValue::serialize_into(value, &mut bytes).expect("encoded storage value fits") as u8;
+        Self { bytes, len }
+    }
+}
+
+#[cfg(all(feature = "lighting", feature = "rynk"))]
+impl<'a, const N: usize> MapValue<'a> for RawValueBytes<N> {
+    fn serialize_into(&self, buffer: &mut [u8]) -> Result<usize, SerializationError> {
+        let len = usize::from(self.len);
+        if buffer.len() < len {
+            return Err(SerializationError::BufferTooSmall);
+        }
+        buffer[..len].copy_from_slice(&self.bytes[..len]);
+        Ok(len)
+    }
+
+    fn deserialize_from(_buffer: &'a [u8]) -> Result<(Self, usize), SerializationError> {
+        Err(SerializationError::InvalidFormat)
+    }
+}
+
+#[cfg(all(feature = "lighting", feature = "rynk"))]
+#[inline(never)]
+fn empty_v3_conditional_shard_bytes() -> RawValueBytes<4> {
+    RawValueBytes::encode(&StorageValue::LightingRuntimeConditionalSceneShardV3(
+        heapless::Vec::new(),
+    ))
+}
+
+#[cfg(all(feature = "lighting", feature = "rynk"))]
+#[inline(never)]
+fn empty_v4_rule_shard_bytes() -> RawValueBytes<4> {
+    RawValueBytes::encode(&StorageValue::LightingRuleShardV4(heapless::Vec::new()))
+}
+
+/// Subset of [`StorageValue`] that tasks fetch via [`read`], keeping [`REPLY`] small in `.bss`.
+#[derive(Clone, Debug)]
+enum ReadValue {
+    StorageConfig(u32),
+    ConnectionType(ConnectionType),
+    #[cfg(all(feature = "_ble", feature = "split"))]
+    PeerAddress(PeerAddress),
+    #[cfg(feature = "_ble")]
+    BondInfo(ProfileInfo),
+    #[cfg(feature = "_ble")]
+    ActiveBleProfile(u8),
+    #[cfg(feature = "_ble")]
+    BleName(BleName),
+    #[cfg(feature = "_ble")]
+    AutoSwitchTransport(bool),
+    UserData(heapless::Vec<u8, USER_DATA_MAX_SIZE>),
+    #[cfg(feature = "rynk")]
+    LayerMetadata(LayerMetadata),
+}
+
+impl ReadValue {
+    fn try_from_storage(value: StorageValue) -> Option<Self> {
+        match value {
+            StorageValue::StorageConfig(v) => Some(Self::StorageConfig(v)),
+            StorageValue::ConnectionType(v) => Some(Self::ConnectionType(v)),
+            #[cfg(all(feature = "_ble", feature = "split"))]
+            StorageValue::PeerAddress(v) => Some(Self::PeerAddress(v)),
+            #[cfg(feature = "_ble")]
+            StorageValue::BondInfo(v) => Some(Self::BondInfo(v)),
+            #[cfg(feature = "_ble")]
+            StorageValue::ActiveBleProfile(v) => Some(Self::ActiveBleProfile(v)),
+            #[cfg(feature = "_ble")]
+            StorageValue::BleName(v) => Some(Self::BleName(v)),
+            #[cfg(feature = "_ble")]
+            StorageValue::AutoSwitchTransport(v) => Some(Self::AutoSwitchTransport(v)),
+            StorageValue::UserData(v) => Some(Self::UserData(v)),
+            #[cfg(feature = "rynk")]
+            StorageValue::LayerMetadata(v) => Some(Self::LayerMetadata(v)),
+            _ => None,
+        }
+    }
+
+    fn into_storage(self) -> StorageValue {
+        match self {
+            Self::StorageConfig(v) => StorageValue::StorageConfig(v),
+            Self::ConnectionType(v) => StorageValue::ConnectionType(v),
+            #[cfg(all(feature = "_ble", feature = "split"))]
+            Self::PeerAddress(v) => StorageValue::PeerAddress(v),
+            #[cfg(feature = "_ble")]
+            Self::BondInfo(v) => StorageValue::BondInfo(v),
+            #[cfg(feature = "_ble")]
+            Self::ActiveBleProfile(v) => StorageValue::ActiveBleProfile(v),
+            #[cfg(feature = "_ble")]
+            Self::BleName(v) => StorageValue::BleName(v),
+            #[cfg(feature = "_ble")]
+            Self::AutoSwitchTransport(v) => StorageValue::AutoSwitchTransport(v),
+            Self::UserData(v) => StorageValue::UserData(v),
+            #[cfg(feature = "rynk")]
+            Self::LayerMetadata(v) => StorageValue::LayerMetadata(v),
+        }
+    }
+}
 
 /// The lights' output mode, and with `lighting_persist_brightness` their output
 /// brightness, as a host or a lighting key last left them.
@@ -939,142 +1117,6 @@ impl LightingTableWrite {
     }
 }
 
-/// Wire-compatible proxy for `StorageValue::StorageConfig(u32)` (variant tag 0) so
-/// `Storage::new` does not hold a full `StorageValue` across `.await` points.
-struct SchemaConfigValue(u32);
-
-impl<'a> MapValue<'a> for SchemaConfigValue {
-    fn serialize_into(&self, buffer: &mut [u8]) -> Result<usize, SerializationError> {
-        if buffer.is_empty() {
-            return Err(SerializationError::BufferTooSmall);
-        }
-        buffer[0] = 0;
-        let used = postcard::to_slice(&self.0, &mut buffer[1..])
-            .map(|slice| slice.len())
-            .map_err(SerializationError::from)?;
-        Ok(1 + used)
-    }
-
-    fn deserialize_from(buffer: &'a [u8]) -> Result<(Self, usize), SerializationError> {
-        let (&tag, rest) = buffer.split_first().ok_or(SerializationError::InvalidFormat)?;
-        if tag != 0 {
-            return Err(SerializationError::InvalidFormat);
-        }
-        let (hash, tail): (u32, &[u8]) = postcard::take_from_bytes(rest).map_err(SerializationError::from)?;
-        Ok((Self(hash), buffer.len() - tail.len()))
-    }
-}
-
-/// Pre-encoded storage value bytes so shard writers can store an empty legacy shard
-/// without keeping a full [`StorageValue`] live across `.await` alongside the incoming shard.
-#[cfg(all(feature = "lighting", feature = "rynk"))]
-struct RawValueBytes<const N: usize> {
-    bytes: [u8; N],
-    len: u8,
-}
-
-#[cfg(all(feature = "lighting", feature = "rynk"))]
-impl<const N: usize> RawValueBytes<N> {
-    fn encode(value: &StorageValue) -> Self {
-        let mut bytes = [0u8; N];
-        let len = MapValue::serialize_into(value, &mut bytes).expect("encoded storage value fits") as u8;
-        Self { bytes, len }
-    }
-}
-
-#[cfg(all(feature = "lighting", feature = "rynk"))]
-impl<'a, const N: usize> MapValue<'a> for RawValueBytes<N> {
-    fn serialize_into(&self, buffer: &mut [u8]) -> Result<usize, SerializationError> {
-        let len = usize::from(self.len);
-        if buffer.len() < len {
-            return Err(SerializationError::BufferTooSmall);
-        }
-        buffer[..len].copy_from_slice(&self.bytes[..len]);
-        Ok(len)
-    }
-
-    fn deserialize_from(_buffer: &'a [u8]) -> Result<(Self, usize), SerializationError> {
-        Err(SerializationError::InvalidFormat)
-    }
-}
-
-#[cfg(all(feature = "lighting", feature = "rynk"))]
-#[inline(never)]
-fn empty_v3_conditional_shard_bytes() -> RawValueBytes<4> {
-    RawValueBytes::encode(&StorageValue::LightingRuntimeConditionalSceneShardV3(
-        heapless::Vec::new(),
-    ))
-}
-
-#[cfg(all(feature = "lighting", feature = "rynk"))]
-#[inline(never)]
-fn empty_v4_rule_shard_bytes() -> RawValueBytes<4> {
-    RawValueBytes::encode(&StorageValue::LightingRuleShardV4(heapless::Vec::new()))
-}
-
-/// Subset of [`StorageValue`] that tasks fetch via [`read`], keeping [`REPLY`] small in `.bss`.
-#[derive(Clone, Debug)]
-enum ReadValue {
-    StorageConfig(u32),
-    ConnectionType(ConnectionType),
-    #[cfg(all(feature = "_ble", feature = "split"))]
-    PeerAddress(PeerAddress),
-    #[cfg(feature = "_ble")]
-    BondInfo(ProfileInfo),
-    #[cfg(feature = "_ble")]
-    ActiveBleProfile(u8),
-    #[cfg(feature = "_ble")]
-    BleName(BleName),
-    #[cfg(feature = "_ble")]
-    AutoSwitchTransport(bool),
-    UserData(heapless::Vec<u8, USER_DATA_MAX_SIZE>),
-    #[cfg(feature = "rynk")]
-    LayerMetadata(LayerMetadata),
-}
-
-impl ReadValue {
-    fn try_from_storage(value: StorageValue) -> Option<Self> {
-        match value {
-            StorageValue::StorageConfig(v) => Some(Self::StorageConfig(v)),
-            StorageValue::ConnectionType(v) => Some(Self::ConnectionType(v)),
-            #[cfg(all(feature = "_ble", feature = "split"))]
-            StorageValue::PeerAddress(v) => Some(Self::PeerAddress(v)),
-            #[cfg(feature = "_ble")]
-            StorageValue::BondInfo(v) => Some(Self::BondInfo(v)),
-            #[cfg(feature = "_ble")]
-            StorageValue::ActiveBleProfile(v) => Some(Self::ActiveBleProfile(v)),
-            #[cfg(feature = "_ble")]
-            StorageValue::BleName(v) => Some(Self::BleName(v)),
-            #[cfg(feature = "_ble")]
-            StorageValue::AutoSwitchTransport(v) => Some(Self::AutoSwitchTransport(v)),
-            StorageValue::UserData(v) => Some(Self::UserData(v)),
-            #[cfg(feature = "rynk")]
-            StorageValue::LayerMetadata(v) => Some(Self::LayerMetadata(v)),
-            _ => None,
-        }
-    }
-
-    fn into_storage(self) -> StorageValue {
-        match self {
-            Self::StorageConfig(v) => StorageValue::StorageConfig(v),
-            Self::ConnectionType(v) => StorageValue::ConnectionType(v),
-            #[cfg(all(feature = "_ble", feature = "split"))]
-            Self::PeerAddress(v) => StorageValue::PeerAddress(v),
-            #[cfg(feature = "_ble")]
-            Self::BondInfo(v) => StorageValue::BondInfo(v),
-            #[cfg(feature = "_ble")]
-            Self::ActiveBleProfile(v) => StorageValue::ActiveBleProfile(v),
-            #[cfg(feature = "_ble")]
-            Self::BleName(v) => StorageValue::BleName(v),
-            #[cfg(feature = "_ble")]
-            Self::AutoSwitchTransport(v) => StorageValue::AutoSwitchTransport(v),
-            Self::UserData(v) => StorageValue::UserData(v),
-            #[cfg(feature = "rynk")]
-            Self::LayerMetadata(v) => StorageValue::LayerMetadata(v),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(crate) struct BehaviorConfig {
@@ -1249,6 +1291,25 @@ impl<F: AsyncNorFlash> Storage<F> {
         }
     }
 
+    #[cfg(feature = "rynk")]
+    #[inline(never)]
+    async fn store_staged_pointing_config(&mut self) -> Result<Option<ReadValue>, ()> {
+        let config = STAGED_POINTING_CONFIG.lock(|cell| cell.borrow_mut().take());
+        POINTING_CONFIG_CONSUMED.signal(());
+        let Some(config) = config else {
+            return Err(());
+        };
+        self.flash
+            .store_item(
+                &mut self.buffer,
+                &StorageKey::PointingConfig,
+                &StorageValue::PointingConfig(config),
+            )
+            .await
+            .map(|_| None)
+            .map_err(print_storage_error::<F>)
+    }
+
     // Like `store`: split first so the future holds the pair, not the pair and `item`.
     fn put(&mut self, item: StorageItem) -> impl Future<Output = Result<(), SSError<F::Error>>> {
         let (key, value) = item.split();
@@ -1315,20 +1376,20 @@ impl<F: AsyncNorFlash> Storage<F> {
         #[cfg(feature = "host")]
         let mut clear_layout = false;
 
-        let schema_matches = match match &mut slot {
-            FlashSlot::Map(map) => map
+        let schema_matches = match &mut slot {
+            FlashSlot::Map(map) => match map
                 .fetch_item::<SchemaConfigValue>(&mut buffer, &StorageKey::StorageConfig)
-                .await,
+                .await
+            {
+                Ok(Some(SchemaConfigValue(schema_hash))) => schema_hash == SCHEMA_HASH,
+                // A failed read says nothing about the schema, so it must not erase valid data.
+                Err(e @ SSError::Storage { .. }) => {
+                    print_storage_error::<F>(e);
+                    true
+                }
+                _ => false,
+            },
             _ => unreachable!(),
-        }
-        {
-            Ok(Some(StorageValue::StorageConfig(schema_hash))) => schema_hash == SCHEMA_HASH,
-            // A failed read says nothing about the schema, so it must not erase valid data.
-            Err(e @ SSError::Storage { .. }) => {
-                print_storage_error::<F>(e);
-                true
-            }
-            _ => false,
         };
         if storage_config.clear_storage || !schema_matches {
             debug!("Clearing storage!");
@@ -1702,12 +1763,11 @@ impl<F: AsyncNorFlash> Storage<F> {
         }
         let generation = write.generation.expect("begun above");
         if begins_generation {
-            self.put(StorageItem::LightingRuleShard {
-                generation,
-                index: 0,
-                rules: heapless::Vec::new(),
-            })
-            .await?;
+            let empty = empty_v4_rule_shard_bytes();
+            self.flash
+                .store_item(&mut self.buffer, &generation.rule_shard_key(0), &empty)
+                .await
+                .inspect_err(|_| error!("Failed to clear lighting rule shard"))?;
         }
         write.fold(cells.as_slice());
         match self.fetch(generation.runtime_conditional_shard_key(index)).await {
@@ -1737,12 +1797,11 @@ impl<F: AsyncNorFlash> Storage<F> {
         }
         let generation = write.generation.expect("begun above");
         if begins_generation {
-            self.put(StorageItem::LightingRuntimeConditionalSceneShard {
-                generation,
-                index: 0,
-                cells: heapless::Vec::new(),
-            })
-            .await?;
+            let empty = empty_v3_conditional_shard_bytes();
+            self.flash
+                .store_item(&mut self.buffer, &generation.runtime_conditional_shard_key(0), &empty)
+                .await
+                .inspect_err(|_| error!("Failed to clear legacy lighting conditional shard"))?;
         }
         write.fold_bytes(&rules);
         match self.fetch(generation.rule_shard_key(index)).await {
@@ -1834,183 +1893,205 @@ impl<F: AsyncNorFlash> Storage<F> {
         capacity: usize,
         mut install: impl FnMut(LightingRule),
     ) -> usize {
-        if !self
-            .walk_lighting_runtime_conditional_scenes(capacity, &mut |_| {})
-            .await
+        let mut noop = |_| {};
+        if !crate::poll_separately(core::pin::pin!(
+            self.walk_lighting_runtime_conditional_scenes(capacity, &mut noop)
+        ))
+        .await
         {
             return 0;
         }
         let mut yielded = 0;
-        self.walk_lighting_runtime_conditional_scenes(capacity, &mut |rule| {
+        let mut emit = |rule| {
             install(rule);
             yielded += 1;
-        })
+        };
+        crate::poll_separately(core::pin::pin!(
+            self.walk_lighting_runtime_conditional_scenes(capacity, &mut emit)
+        ))
         .await;
         yielded
     }
 
-    /// Walk the persisted table in order, yielding at most `limit` rules.
-    /// Returns `false` when a committed table fails its length or digest
-    /// check; anything yielded before that point belongs to a torn table.
+    /// Walk a committed V4 rule table. Returns `None` when shard 0 is absent or
+    /// empty (meaning this generation stores V3 shards instead), `Some(true)` on
+    /// a valid table, and `Some(false)` on a torn or corrupt V4 table.
     #[cfg(all(feature = "lighting", feature = "rynk"))]
-    async fn walk_lighting_runtime_conditional_scenes(
+    #[inline(never)]
+    async fn walk_committed_v4_lighting_rules(
         &mut self,
+        commit: LightingRuntimeConditionalSceneCommitRecord,
+        limit: usize,
+        visit: &mut dyn FnMut(LightingRule),
+    ) -> Option<bool> {
+        let mut digest = LightingTableDigest::new();
+        let mut seen: u16 = 0;
+        let mut yielded = 0_usize;
+        let mut index: u8 = 0;
+        while seen < commit.len {
+            let Ok(Some(StorageValue::LightingRuleShardV4(bytes))) =
+                self.fetch(commit.generation.rule_shard_key(index)).await
+            else {
+                return if index == 0 { None } else { Some(false) };
+            };
+            if bytes.is_empty() {
+                return if index == 0 { None } else { Some(false) };
+            }
+            let mut remaining = bytes.as_slice();
+            while seen < commit.len && !remaining.is_empty() {
+                let before = remaining.len();
+                let Ok((rule, rest)) = postcard::take_from_bytes::<LightingRule>(remaining) else {
+                    return Some(false);
+                };
+                if rule.validate().is_err() {
+                    return Some(false);
+                }
+                digest.fold_bytes(&remaining[..before - rest.len()]);
+                seen += 1;
+                if yielded < limit {
+                    visit(rule);
+                    yielded += 1;
+                }
+                remaining = rest;
+            }
+            if seen < commit.len {
+                let Some(next) = index.checked_add(1) else {
+                    return Some(false);
+                };
+                index = next;
+            }
+        }
+        Some(digest.value() == commit.digest)
+    }
+
+    #[cfg(all(feature = "lighting", feature = "rynk"))]
+    #[inline(never)]
+    async fn walk_committed_v3_lighting_rules(
+        &mut self,
+        commit: LightingRuntimeConditionalSceneCommitRecord,
         limit: usize,
         visit: &mut dyn FnMut(LightingRule),
     ) -> bool {
+        let mut digest = LightingTableDigest::new();
+        let mut seen: u16 = 0;
         let mut yielded = 0_usize;
-        if let Ok(Some(StorageValue::LightingRuntimeConditionalSceneCommit(commit))) =
-            self.fetch(StorageKey::LightingRuntimeConditionalSceneCommit).await
-        {
-            if commit.len == 0 {
-                return true;
+        let mut index: u8 = 0;
+        while seen < commit.len {
+            let Ok(Some(StorageValue::LightingRuntimeConditionalSceneShardV3(shard))) =
+                self.fetch(commit.generation.runtime_conditional_shard_key(index)).await
+            else {
+                return false;
+            };
+            if shard.is_empty() {
+                return false;
             }
-            let first = self.fetch(commit.generation.rule_shard_key(0)).await.ok().flatten();
-            if matches!(first, Some(StorageValue::LightingRuleShardV4(ref bytes)) if !bytes.is_empty()) {
-                let mut digest = LightingTableDigest::new();
-                let mut seen: u16 = 0;
-                let mut index: u8 = 0;
-                let mut shard = first;
-                while seen < commit.len {
-                    let Some(StorageValue::LightingRuleShardV4(bytes)) = shard.take() else {
-                        return false;
-                    };
-                    if bytes.is_empty() {
-                        return false;
-                    }
-                    let mut remaining = bytes.as_slice();
-                    while seen < commit.len && !remaining.is_empty() {
-                        let before = remaining.len();
-                        let Ok((rule, rest)) = postcard::take_from_bytes::<LightingRule>(remaining) else {
-                            return false;
-                        };
-                        if rule.validate().is_err() {
-                            return false;
-                        }
-                        digest.fold_bytes(&remaining[..before - rest.len()]);
-                        seen += 1;
-                        if yielded < limit {
-                            visit(rule);
-                            yielded += 1;
-                        }
-                        remaining = rest;
-                    }
-                    if seen < commit.len {
-                        let Some(next) = index.checked_add(1) else {
-                            return false;
-                        };
-                        index = next;
-                        shard = self.fetch(commit.generation.rule_shard_key(index)).await.ok().flatten();
-                    }
-                }
-                return digest.value() == commit.digest;
-            }
-
-            let mut digest = LightingTableDigest::new();
-            let mut seen: u16 = 0;
-            let mut index: u8 = 0;
-            while seen < commit.len {
-                let Ok(Some(StorageValue::LightingRuntimeConditionalSceneShardV3(shard))) =
-                    self.fetch(commit.generation.runtime_conditional_shard_key(index)).await
-                else {
-                    return false;
-                };
-                if shard.is_empty() {
-                    return false;
-                }
-                for cell in shard {
-                    if seen == commit.len {
-                        break;
-                    }
-                    digest.fold(&cell);
-                    seen += 1;
-                    if yielded < limit
-                        && let Ok(rule) = LightingRule::from_advanced(cell)
-                    {
-                        visit(rule);
-                        yielded += 1;
-                    }
-                }
-                let Some(next) = index.checked_add(1) else {
-                    return false;
-                };
-                index = next;
-            }
-            return digest.value() == commit.digest;
-        }
-
-        if let Ok(Some(StorageValue::LightingRuntimeConditionalSceneTableV3(saved_len))) =
-            self.fetch(StorageKey::LightingRuntimeConditionalSceneTableV3).await
-        {
-            let len = (saved_len as usize).min(limit);
-            let mut index: u8 = 0;
-            'shards: while yielded < len {
-                let Ok(Some(StorageValue::LightingRuntimeConditionalSceneShardV3(shard))) = self
-                    .fetch(StorageKey::LightingRuntimeConditionalSceneShardV3(index))
-                    .await
-                else {
-                    break;
-                };
-                if shard.is_empty() {
+            for cell in shard {
+                if seen == commit.len {
                     break;
                 }
-                for cell in shard {
-                    if yielded == len {
-                        break 'shards;
-                    }
-                    let Ok(rule) = LightingRule::from_advanced(cell) else {
-                        break 'shards;
-                    };
+                digest.fold(&cell);
+                seen += 1;
+                if yielded < limit
+                    && let Ok(rule) = LightingRule::from_advanced(cell)
+                {
                     visit(rule);
                     yielded += 1;
                 }
-                let Some(next) = index.checked_add(1) else {
-                    break;
-                };
-                index = next;
             }
-            return true;
+            let Some(next) = index.checked_add(1) else {
+                return false;
+            };
+            index = next;
         }
+        digest.value() == commit.digest
+    }
 
-        if let Ok(Some(StorageValue::LightingRuntimeConditionalSceneTableV2(saved_len))) =
-            self.fetch(StorageKey::LightingRuntimeConditionalSceneTableV2).await
-        {
-            let len = (saved_len as usize).min(limit);
-            let mut index: u8 = 0;
-            'v2_shards: while yielded < len {
-                let Ok(Some(StorageValue::LightingRuntimeConditionalSceneShardV2(shard))) = self
-                    .fetch(StorageKey::LightingRuntimeConditionalSceneShardV2(index))
-                    .await
-                else {
-                    break;
-                };
-                if shard.is_empty() {
-                    break;
-                }
-                for cell in shard {
-                    if yielded == len {
-                        break 'v2_shards;
-                    }
-                    let Ok(rule) = LightingRule::from_advanced(cell.into()) else {
-                        break 'v2_shards;
-                    };
-                    visit(rule);
-                    yielded += 1;
-                }
-                let Some(next) = index.checked_add(1) else {
-                    break;
-                };
-                index = next;
-            }
-            return true;
-        }
-
-        let Ok(Some(StorageValue::LightingRuntimeConditionalSceneTable(saved_len))) =
-            self.fetch(StorageKey::LightingRuntimeConditionalSceneTable).await
-        else {
-            return true;
-        };
+    #[cfg(all(feature = "lighting", feature = "rynk"))]
+    #[inline(never)]
+    async fn walk_legacy_v3_lighting_rules(
+        &mut self,
+        saved_len: u16,
+        limit: usize,
+        visit: &mut dyn FnMut(LightingRule),
+    ) {
         let len = (saved_len as usize).min(limit);
+        let mut yielded = 0_usize;
+        let mut index: u8 = 0;
+        'shards: while yielded < len {
+            let Ok(Some(StorageValue::LightingRuntimeConditionalSceneShardV3(shard))) = self
+                .fetch(StorageKey::LightingRuntimeConditionalSceneShardV3(index))
+                .await
+            else {
+                break;
+            };
+            if shard.is_empty() {
+                break;
+            }
+            for cell in shard {
+                if yielded == len {
+                    break 'shards;
+                }
+                let Ok(rule) = LightingRule::from_advanced(cell) else {
+                    break 'shards;
+                };
+                visit(rule);
+                yielded += 1;
+            }
+            let Some(next) = index.checked_add(1) else {
+                break;
+            };
+            index = next;
+        }
+    }
+
+    #[cfg(all(feature = "lighting", feature = "rynk"))]
+    #[inline(never)]
+    async fn walk_legacy_v2_lighting_rules(
+        &mut self,
+        saved_len: u16,
+        limit: usize,
+        visit: &mut dyn FnMut(LightingRule),
+    ) {
+        let len = (saved_len as usize).min(limit);
+        let mut yielded = 0_usize;
+        let mut index: u8 = 0;
+        'v2_shards: while yielded < len {
+            let Ok(Some(StorageValue::LightingRuntimeConditionalSceneShardV2(shard))) = self
+                .fetch(StorageKey::LightingRuntimeConditionalSceneShardV2(index))
+                .await
+            else {
+                break;
+            };
+            if shard.is_empty() {
+                break;
+            }
+            for cell in shard {
+                if yielded == len {
+                    break 'v2_shards;
+                }
+                let Ok(rule) = LightingRule::from_advanced(cell.into()) else {
+                    break 'v2_shards;
+                };
+                visit(rule);
+                yielded += 1;
+            }
+            let Some(next) = index.checked_add(1) else {
+                break;
+            };
+            index = next;
+        }
+    }
+
+    #[cfg(all(feature = "lighting", feature = "rynk"))]
+    #[inline(never)]
+    async fn walk_legacy_v1_lighting_rules(
+        &mut self,
+        saved_len: u16,
+        limit: usize,
+        visit: &mut dyn FnMut(LightingRule),
+    ) {
+        let len = (saved_len as usize).min(limit);
+        let mut yielded = 0_usize;
         let mut index: u8 = 0;
         'legacy_shards: while yielded < len {
             let Ok(Some(StorageValue::LightingRuntimeConditionalSceneShard(shard))) = self
@@ -2043,7 +2124,107 @@ impl<F: AsyncNorFlash> Storage<F> {
             };
             index = next;
         }
+    }
+
+    /// Walk the persisted table in order, yielding at most `limit` rules.
+    /// Returns `false` when a committed table fails its length or digest
+    /// check; anything yielded before that point belongs to a torn table.
+    #[cfg(all(feature = "lighting", feature = "rynk"))]
+    async fn walk_lighting_runtime_conditional_scenes(
+        &mut self,
+        limit: usize,
+        visit: &mut dyn FnMut(LightingRule),
+    ) -> bool {
+        if let Ok(Some(StorageValue::LightingRuntimeConditionalSceneCommit(commit))) =
+            self.fetch(StorageKey::LightingRuntimeConditionalSceneCommit).await
+        {
+            if commit.len == 0 {
+                return true;
+            }
+            if let Some(valid) = self.walk_committed_v4_lighting_rules(commit, limit, visit).await {
+                return valid;
+            }
+            return self.walk_committed_v3_lighting_rules(commit, limit, visit).await;
+        }
+
+        if let Ok(Some(StorageValue::LightingRuntimeConditionalSceneTableV3(saved_len))) =
+            self.fetch(StorageKey::LightingRuntimeConditionalSceneTableV3).await
+        {
+            self.walk_legacy_v3_lighting_rules(saved_len, limit, visit).await;
+            return true;
+        }
+
+        if let Ok(Some(StorageValue::LightingRuntimeConditionalSceneTableV2(saved_len))) =
+            self.fetch(StorageKey::LightingRuntimeConditionalSceneTableV2).await
+        {
+            self.walk_legacy_v2_lighting_rules(saved_len, limit, visit).await;
+            return true;
+        }
+
+        if let Ok(Some(StorageValue::LightingRuntimeConditionalSceneTable(saved_len))) =
+            self.fetch(StorageKey::LightingRuntimeConditionalSceneTable).await
+        {
+            self.walk_legacy_v1_lighting_rules(saved_len, limit, visit).await;
+        }
         true
+    }
+
+    #[cfg(feature = "host")]
+    #[inline(never)]
+    async fn store_keymap_segment(
+        &mut self,
+        layer: u8,
+        row: u8,
+        col: u8,
+        actions: heapless::Vec<KeyAction, KEYMAP_SEGMENT_KEYS>,
+    ) -> Result<Option<ReadValue>, ()> {
+        // A host resending a row (a retry after `Busy`, Vial's whole-buffer write) leaves
+        // flash alone when every cell is already stored. Cells compare by their encoding:
+        // `KeyAction`'s `==` ignores the tap-hold profile, which flash must keep.
+        let unchanged = matches!(
+            self.fetch(StorageKey::KeymapSegment { layer, row, col }).await,
+            Ok(Some(StorageValue::KeymapSegment(stored)))
+                if stored.len() == actions.len()
+                    && stored.iter().zip(&actions).all(|(stored, action)| {
+                        let (mut a, mut b) = ([0u8; 16], [0u8; 16]);
+                        matches!(
+                            (postcard::to_slice(stored, &mut a), postcard::to_slice(action, &mut b)),
+                            (Ok(a), Ok(b)) if a == b
+                        )
+                    })
+        );
+        if unchanged {
+            return Ok(None);
+        }
+        self.put(StorageItem::KeymapSegment {
+            layer,
+            row,
+            col,
+            actions,
+        })
+        .await
+        .map(|_| None)
+        .map_err(print_storage_error::<F>)
+    }
+
+    #[cfg(all(feature = "lighting", feature = "rynk"))]
+    #[inline(never)]
+    async fn store_if_changed<T: PartialEq>(
+        &mut self,
+        key: StorageKey,
+        value: T,
+        extract: fn(&StorageValue) -> Option<&T>,
+        build: fn(T) -> StorageItem,
+    ) -> Result<Option<ReadValue>, ()> {
+        if let Ok(Some(saved)) = self.fetch(key).await
+            && extract(&saved) == Some(&value)
+        {
+            return Ok(None);
+        }
+        self.put(build(value))
+            .await
+            .map(|_| None)
+            .map_err(print_storage_error::<F>)
     }
 }
 
@@ -2056,33 +2237,18 @@ impl<F: AsyncNorFlash> crate::core_traits::Runnable for Storage<F> {
         loop {
             let (message, reply_id) = FLASH_CHANNEL.receive().await;
             let result = match message {
-                // A host resending a row (a retry after `Busy`, Vial's whole-buffer write) leaves
-                // flash alone when every cell is already stored. Cells compare by their encoding:
-                // `KeyAction`'s `==` ignores the tap-hold profile, which flash must keep.
                 #[cfg(feature = "host")]
                 FlashOperationMessage::Store(StorageItem::KeymapSegment {
                     layer,
                     row,
                     col,
                     actions,
-                }) if matches!(
-                    self.fetch(StorageKey::KeymapSegment { layer, row, col }).await,
-                    Ok(Some(StorageValue::KeymapSegment(stored)))
-                        if stored.len() == actions.len()
-                            && stored.iter().zip(&actions).all(|(stored, action)| {
-                                let (mut a, mut b) = ([0u8; 16], [0u8; 16]);
-                                matches!(
-                                    (postcard::to_slice(stored, &mut a), postcard::to_slice(action, &mut b)),
-                                    (Ok(a), Ok(b)) if a == b
-                                )
-                            })
-                ) =>
-                {
-                    Ok(None)
-                }
+                }) => self.store_keymap_segment(layer, row, col, actions).await,
                 FlashOperationMessage::Store(item) => {
                     self.put(item).await.map(|_| None).map_err(print_storage_error::<F>)
                 }
+                #[cfg(feature = "rynk")]
+                FlashOperationMessage::StorePointingConfig => self.store_staged_pointing_config().await,
                 FlashOperationMessage::Read(key) => self.fetch_read_value(key).await,
                 FlashOperationMessage::Reset => {
                     let _ = self.flash.erase_all().await;
@@ -2103,12 +2269,6 @@ impl<F: AsyncNorFlash> crate::core_traits::Runnable for Storage<F> {
                     .map(|_| None)
                     .map_err(print_storage_error::<F>),
                 #[cfg(all(feature = "lighting", feature = "rynk"))]
-                FlashOperationMessage::LightingRuntimeConditionalSceneShard { index, cells } => self
-                    .store_lighting_runtime_conditional_shard(&mut runtime_conditional_write, index, cells)
-                    .await
-                    .map(|_| None)
-                    .map_err(print_storage_error::<F>),
-                #[cfg(all(feature = "lighting", feature = "rynk"))]
                 FlashOperationMessage::LightingRuntimeConditionalSceneCommit { len } => self
                     .commit_lighting_runtime_conditional_scenes(&mut runtime_conditional_write, len)
                     .await
@@ -2120,67 +2280,75 @@ impl<F: AsyncNorFlash> crate::core_traits::Runnable for Storage<F> {
                     .await
                     .map(|_| None)
                     .map_err(print_storage_error::<F>),
+                // Lighting state changes on every RGB key press and host edit, so skip
+                // writes that match what is already stored rather than spending flash.
                 #[cfg(all(feature = "lighting", feature = "rynk"))]
                 FlashOperationMessage::LightingExtensionState(record) => {
-                    // The selection changes on every RGB key press and every
-                    // host edit, so skip writes that would store what is
-                    // already there rather than spending a flash entry.
-                    match self.fetch(StorageKey::LightingExtensionState).await {
-                        Ok(Some(StorageValue::LightingExtensionState(saved))) if saved == record => Ok(None),
-                        _ => self
-                            .put(StorageItem::LightingExtensionState(record))
-                            .await
-                            .map(|_| None)
-                            .map_err(print_storage_error::<F>),
-                    }
+                    self.store_if_changed(
+                        StorageKey::LightingExtensionState,
+                        record,
+                        |v| match v {
+                            StorageValue::LightingExtensionState(s) => Some(s),
+                            _ => None,
+                        },
+                        StorageItem::LightingExtensionState,
+                    )
+                    .await
                 }
                 #[cfg(all(feature = "lighting", feature = "rynk"))]
                 FlashOperationMessage::LightingWakeLayers(layers) => {
-                    match self.fetch(StorageKey::LightingWakeLayers).await {
-                        Ok(Some(StorageValue::LightingWakeLayers(saved))) if saved == layers => Ok(None),
-                        _ => self
-                            .put(StorageItem::LightingWakeLayers(layers))
-                            .await
-                            .map(|_| None)
-                            .map_err(print_storage_error::<F>),
-                    }
+                    self.store_if_changed(
+                        StorageKey::LightingWakeLayers,
+                        layers,
+                        |v| match v {
+                            StorageValue::LightingWakeLayers(s) => Some(s),
+                            _ => None,
+                        },
+                        StorageItem::LightingWakeLayers,
+                    )
+                    .await
                 }
                 #[cfg(all(feature = "lighting", feature = "rynk"))]
                 FlashOperationMessage::LightingOutputMode(mode) => {
-                    match self.fetch(StorageKey::LightingOutputMode).await {
-                        Ok(Some(StorageValue::LightingOutputMode(saved))) if saved == mode => Ok(None),
-                        _ => self
-                            .put(StorageItem::LightingOutputMode(mode))
-                            .await
-                            .map(|_| None)
-                            .map_err(print_storage_error::<F>),
-                    }
+                    self.store_if_changed(
+                        StorageKey::LightingOutputMode,
+                        mode,
+                        |v| match v {
+                            StorageValue::LightingOutputMode(s) => Some(s),
+                            _ => None,
+                        },
+                        StorageItem::LightingOutputMode,
+                    )
+                    .await
                 }
                 #[cfg(all(feature = "lighting", feature = "rynk"))]
                 FlashOperationMessage::LightingExtensionParams(record) => {
-                    let key = StorageKey::LightingExtensionParams {
-                        effect: record.effect,
-                        offset: record.offset,
-                    };
-                    match self.fetch(key).await {
-                        Ok(Some(StorageValue::LightingExtensionParams(saved))) if saved == record => Ok(None),
-                        _ => self
-                            .put(StorageItem::LightingExtensionParams(record))
-                            .await
-                            .map(|_| None)
-                            .map_err(print_storage_error::<F>),
-                    }
+                    self.store_if_changed(
+                        StorageKey::LightingExtensionParams {
+                            effect: record.effect,
+                            offset: record.offset,
+                        },
+                        record,
+                        |v| match v {
+                            StorageValue::LightingExtensionParams(s) => Some(s),
+                            _ => None,
+                        },
+                        StorageItem::LightingExtensionParams,
+                    )
+                    .await
                 }
                 #[cfg(all(feature = "lighting", feature = "rynk"))]
                 FlashOperationMessage::LightingExtensionOverlay(record) => {
-                    match self.fetch(StorageKey::LightingExtensionOverlay).await {
-                        Ok(Some(StorageValue::LightingExtensionOverlay(saved))) if saved == record => Ok(None),
-                        _ => self
-                            .put(StorageItem::LightingExtensionOverlay(record))
-                            .await
-                            .map(|_| None)
-                            .map_err(print_storage_error::<F>),
-                    }
+                    self.store_if_changed(
+                        StorageKey::LightingExtensionOverlay,
+                        record,
+                        |v| match v {
+                            StorageValue::LightingExtensionOverlay(s) => Some(s),
+                            _ => None,
+                        },
+                        StorageItem::LightingExtensionOverlay,
+                    )
+                    .await
                 }
             };
             if let Some(id) = reply_id {
@@ -2233,6 +2401,11 @@ const BUFFER_SIZE: usize = {
 pub(crate) fn clear_flash_channel() {
     FLASH_CHANNEL.clear();
     REPLY.reset();
+    #[cfg(feature = "rynk")]
+    {
+        STAGED_POINTING_CONFIG.lock(|cell| *cell.borrow_mut() = None);
+        POINTING_CONFIG_CONSUMED.reset();
+    }
 }
 
 /// Test-only stand-in for the storage task when a simulation has no flash: every
@@ -2240,7 +2413,14 @@ pub(crate) fn clear_flash_channel() {
 #[cfg(any(test, feature = "std"))]
 pub(crate) async fn drain_flash_channel() {
     loop {
-        if let (_, Some(id)) = FLASH_CHANNEL.receive().await {
+        let (message, reply_id) = FLASH_CHANNEL.receive().await;
+        #[cfg(feature = "rynk")]
+        if matches!(message, FlashOperationMessage::StorePointingConfig) {
+            STAGED_POINTING_CONFIG.lock(|cell| *cell.borrow_mut() = None);
+            POINTING_CONFIG_CONSUMED.signal(());
+        }
+        let _ = message;
+        if let Some(id) = reply_id {
             REPLY.signal((id, Ok(None)))
         }
     }
@@ -2250,6 +2430,11 @@ pub(crate) async fn drain_flash_channel() {
 #[cfg(test)]
 pub(crate) async fn receive_flash_message() -> FlashOperationMessage {
     let (message, reply_id) = FLASH_CHANNEL.receive().await;
+    #[cfg(feature = "rynk")]
+    if matches!(message, FlashOperationMessage::StorePointingConfig) {
+        STAGED_POINTING_CONFIG.lock(|cell| *cell.borrow_mut() = None);
+        POINTING_CONFIG_CONSUMED.signal(());
+    }
     if let Some(id) = reply_id {
         REPLY.signal((id, Ok(None)));
     }
@@ -2260,6 +2445,11 @@ pub(crate) async fn receive_flash_message() -> FlashOperationMessage {
 #[cfg(test)]
 pub(crate) fn try_receive_flash_message() -> Option<FlashOperationMessage> {
     let (message, reply_id) = FLASH_CHANNEL.try_receive().ok()?;
+    #[cfg(feature = "rynk")]
+    if matches!(message, FlashOperationMessage::StorePointingConfig) {
+        STAGED_POINTING_CONFIG.lock(|cell| *cell.borrow_mut() = None);
+        POINTING_CONFIG_CONSUMED.signal(());
+    }
     if let Some(id) = reply_id {
         REPLY.signal((id, Ok(None)));
     }
@@ -2389,6 +2579,60 @@ mod tests {
             last,
             Some(FlashOperationMessage::Store(StorageItem::DefaultLayer(9)))
         ));
+    }
+
+    #[cfg(feature = "rynk")]
+    #[test]
+    fn store_pointing_config_is_cancel_safe() {
+        let mut cx = Context::from_waker(Waker::noop());
+        crate::test_support::clear_flash_channel();
+
+        let first_cfg = PointingConfig {
+            revision: 1,
+            ..Default::default()
+        };
+        let second_cfg = PointingConfig {
+            revision: 2,
+            ..Default::default()
+        };
+
+        let stale_id = {
+            let mut first = pin!(store_pointing_config(&first_cfg));
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            // Dropped after queuing `StorePointingConfig` and staging `first_cfg`.
+            match FLASH_CHANNEL.try_receive() {
+                Ok((FlashOperationMessage::StorePointingConfig, Some(id))) => id,
+                other => panic!("expected staged pointing config write, got {other:?}"),
+            }
+        };
+
+        // A second write waits until the storage task consumes the staged slot.
+        let mut second = pin!(store_pointing_config(&second_cfg));
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        assert!(FLASH_CHANNEL.try_receive().is_err());
+
+        // Storage consumes `first_cfg`, signals consumption, and posts the stale reply.
+        assert_eq!(
+            STAGED_POINTING_CONFIG.lock(|cell| cell.borrow_mut().take()),
+            Some(first_cfg)
+        );
+        POINTING_CONFIG_CONSUMED.signal(());
+        REPLY.signal((stale_id, Ok(None)));
+
+        // Second write now stages `second_cfg` and queues its request.
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        let live_id = match FLASH_CHANNEL.try_receive() {
+            Ok((FlashOperationMessage::StorePointingConfig, Some(id))) => id,
+            other => panic!("expected second staged pointing config write, got {other:?}"),
+        };
+        assert_ne!(stale_id, live_id);
+        assert_eq!(
+            STAGED_POINTING_CONFIG.lock(|cell| cell.borrow_mut().take()),
+            Some(second_cfg)
+        );
+        POINTING_CONFIG_CONSUMED.signal(());
+        REPLY.signal((live_id, Ok(None)));
+        assert!(matches!(second.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
     }
 
     // Boxed: the flash part is 16 KB by value and the `new` future copies it several times.
