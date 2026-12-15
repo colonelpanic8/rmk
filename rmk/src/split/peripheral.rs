@@ -32,6 +32,19 @@ use crate::event::{ModifierEvent, WpmUpdateEvent};
 use crate::split::serial::SerialSplitDriver;
 use crate::state::update_status;
 
+// Not inlined, so `trouble_host::new`'s by-value temporaries leave the stack before the BLE tasks are polled.
+#[cfg(feature = "_ble")]
+#[inline(never)]
+fn build_peripheral_ble_stack<'a, C: Controller>(
+    controller: C,
+    resources: &'a mut HostResources<DefaultPacketPool, 1, 0>,
+    address: [u8; 6],
+) -> Stack<'a, C, DefaultPacketPool> {
+    trouble_host::new(controller, resources)
+        .set_random_address(Address::random(address))
+        .build()
+}
+
 /// Run the split peripheral service. On BLE builds this owns the peripheral's
 /// whole BLE stack, sized to its single link (the central) — nothing else
 /// uses it.
@@ -70,9 +83,7 @@ pub async fn run_rmk_split_peripheral<
         crate::ble::rng::init(&controller).await;
         // One central connection; ATT/SMP/signalling do not need dynamic L2CAP slots.
         let mut resources: HostResources<DefaultPacketPool, 1, 0> = HostResources::new();
-        let stack = trouble_host::new(controller, &mut resources)
-            .set_random_address(Address::random(address))
-            .build();
+        let stack = build_peripheral_ble_stack(controller, &mut resources, address);
         crate::split::ble::peripheral::initialize_nrf_ble_split_peripheral_and_run(id, &stack).await;
     }
 }
@@ -170,18 +181,22 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                         }
                         #[cfg(feature = "dfu_split")]
                         SplitMessage::FirmwareChunk { offset, len, data } => {
-                            let actual_len = (len as usize).min(data.0.len());
-                            let chunk_data = &data.0[..actual_len];
-                            let mut buf: heapless::Vec<u8, { crate::dfu::BLOCK_SIZE_DFU }> = heapless::Vec::new();
-                            if buf.extend_from_slice(chunk_data).is_err() {
-                                error!("dfu_split: chunk too large for DFU command buffer");
-                                continue;
-                            }
-                            // The peripheral never receives Start(Local); the first chunk opens the session.
-                            if offset == 0 {
-                                publish_event(DfuCmdEvent(DfuCmd::Start(DfuTarget::Local)));
-                            }
-                            publish_event(DfuCmdEvent(DfuCmd::Write(DfuTarget::Local, offset, buf)));
+                            let crc = {
+                                let actual_len = (len as usize).min(data.0.len());
+                                let chunk_data = &data.0[..actual_len];
+                                let crc = crate::crc32::crc32(chunk_data);
+                                let mut buf: heapless::Vec<u8, { crate::dfu::BLOCK_SIZE_DFU }> = heapless::Vec::new();
+                                if buf.extend_from_slice(chunk_data).is_err() {
+                                    error!("dfu_split: chunk too large for DFU command buffer");
+                                    continue;
+                                }
+                                // The peripheral never receives Start(Local); the first chunk opens the session.
+                                if offset == 0 {
+                                    publish_event(DfuCmdEvent(DfuCmd::Start(DfuTarget::Local)));
+                                }
+                                publish_event(DfuCmdEvent(DfuCmd::Write(DfuTarget::Local, offset, buf)));
+                                crc
+                            };
                             // Wait for handler to finish write_chunk before sending ack
                             loop {
                                 match SPLIT_RESPONSE_CHANNEL.receiver().receive().await {
@@ -190,10 +205,7 @@ impl<S: SplitWriter + SplitReader> SplitPeripheral<S> {
                                 }
                             }
                             // Transport-Ack
-                            let ack = SplitMessage::FirmwareChunkAck {
-                                offset,
-                                crc: crate::crc32::crc32(chunk_data),
-                            };
+                            let ack = SplitMessage::FirmwareChunkAck { offset, crc };
                             self.split_driver.write(&ack).await.ok();
                         }
                         #[cfg(feature = "dfu_split")]

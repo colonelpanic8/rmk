@@ -44,6 +44,15 @@ pub(crate) struct BleSplitPeripheralServer {
     pub(crate) service: SplitBleService,
 }
 
+impl BleSplitPeripheralServer<'_> {
+    // Not inlined, so the by-value attribute table it builds leaves the stack before the
+    // BLE tasks are polled; the returned server is written straight into the caller's future.
+    #[inline(never)]
+    fn new_split_server() -> Self {
+        Self::new_default("rmk").unwrap()
+    }
+}
+
 /// BLE driver for split peripheral
 pub(crate) struct BleSplitPeripheralDriver<'stack, 'server, 'c, P: PacketPool> {
     message_to_peripheral: Characteristic<GattSplitMessage>,
@@ -222,7 +231,7 @@ pub async fn initialize_nrf_ble_split_peripheral_and_run<
         #[cfg(feature = "subrating")]
         init_subrating_host_feature(stack).await;
 
-        let server = BleSplitPeripheralServer::new_default("rmk").unwrap();
+        let server = BleSplitPeripheralServer::new_split_server();
         loop {
             update_status(|c| *c = ConnectionStatus::new());
             publish_event(CentralConnectedEvent { connected: false });
