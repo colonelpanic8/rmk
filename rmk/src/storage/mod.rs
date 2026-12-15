@@ -52,12 +52,12 @@ static FLASH_CHANNEL: Channel<crate::RawMutex, (FlashOperationMessage, Option<u8
 /// so only one request waits on `REPLY` at a time.
 static REQUEST_ID: Mutex<crate::RawMutex, u8> = Mutex::new(0);
 /// Storage's reply of a request, `(request id, reply)`.
-static REPLY: Signal<crate::RawMutex, (u8, Result<Option<StorageValue>, ()>)> = Signal::new();
+static REPLY: Signal<crate::RawMutex, (u8, Result<Option<ReadValue>, ()>)> = Signal::new();
 
 /// Send `message` to the storage task and wait for its reply.
 /// Not an `async fn`, and no `send` future: either would hold a second copy of `message`.
 #[allow(clippy::manual_async_fn)]
-fn request(mut message: FlashOperationMessage) -> impl Future<Output = Result<Option<StorageValue>, ()>> {
+fn request(mut message: FlashOperationMessage) -> impl Future<Output = Result<Option<ReadValue>, ()>> {
     async move {
         let mut id = REQUEST_ID.lock().await;
         *id = id.wrapping_add(1);
@@ -79,8 +79,10 @@ fn request(mut message: FlashOperationMessage) -> impl Future<Output = Result<Op
 }
 
 /// Write `item`, resolving once it has landed on flash.
-pub(crate) fn store(item: StorageItem) -> impl Future<Output = Result<Option<StorageValue>, ()>> {
-    request(FlashOperationMessage::Store(item))
+#[allow(clippy::manual_async_fn)]
+pub(crate) fn store(item: StorageItem) -> impl Future<Output = Result<(), ()>> {
+    let fut = request(FlashOperationMessage::Store(item));
+    async move { fut.await.map(|_| ()) }
 }
 
 /// Write `item` without waiting for the result.
@@ -88,9 +90,25 @@ pub(crate) fn store_unchecked(item: StorageItem) -> impl Future<Output = ()> {
     FLASH_CHANNEL.send((FlashOperationMessage::Store(item), None))
 }
 
+/// Write `val` by constructing its [`StorageItem`] only when the channel is ready,
+/// so the returned future stores `T` across `.await` instead of a full [`StorageItem`].
+pub(crate) fn store_unchecked_with<T>(val: T, build: fn(T) -> StorageItem) -> impl Future<Output = ()> {
+    let mut val = Some(val);
+    poll_fn(move |cx| {
+        if FLASH_CHANNEL.poll_ready_to_send(cx).is_pending() {
+            return core::task::Poll::Pending;
+        }
+        let item = build(val.take().expect("polled after completion"));
+        let _ = FLASH_CHANNEL.try_send((FlashOperationMessage::Store(item), None));
+        core::task::Poll::Ready(())
+    })
+}
+
 /// Read a stored item.
+#[allow(clippy::manual_async_fn)]
 pub(crate) fn read(key: StorageKey) -> impl Future<Output = Result<Option<StorageValue>, ()>> {
-    request(FlashOperationMessage::Read(key))
+    let fut = request(FlashOperationMessage::Read(key));
+    async move { fut.await.map(|value| value.map(ReadValue::into_storage)) }
 }
 
 /// Erase everything and reboot. Fire and forget.
@@ -115,8 +133,8 @@ pub async fn store_user_data(slot: u8, bytes: &[u8]) -> Result<(), heapless::Cap
 ///
 /// Answered by the storage task, so it only works once `Storage` is running.
 pub async fn read_user_data(slot: u8) -> Option<heapless::Vec<u8, USER_DATA_MAX_SIZE>> {
-    match read(StorageKey::UserData(slot)).await {
-        Ok(Some(StorageValue::UserData(data))) => Some(data),
+    match request(FlashOperationMessage::Read(StorageKey::UserData(slot))).await {
+        Ok(Some(ReadValue::UserData(data))) => Some(data),
         _ => None,
     }
 }
@@ -300,6 +318,51 @@ pub(crate) enum StorageValue {
 
 impl<'a> PostcardValue<'a> for StorageValue {}
 
+/// Subset of [`StorageValue`] that tasks fetch via [`read`], keeping [`REPLY`] small in `.bss`.
+#[derive(Clone, Debug)]
+enum ReadValue {
+    StorageConfig(u32),
+    ConnectionType(ConnectionType),
+    #[cfg(all(feature = "_ble", feature = "split"))]
+    PeerAddress(PeerAddress),
+    #[cfg(feature = "_ble")]
+    BondInfo(ProfileInfo),
+    #[cfg(feature = "_ble")]
+    ActiveBleProfile(u8),
+    UserData(heapless::Vec<u8, USER_DATA_MAX_SIZE>),
+}
+
+impl ReadValue {
+    fn try_from_storage(value: StorageValue) -> Option<Self> {
+        match value {
+            StorageValue::StorageConfig(v) => Some(Self::StorageConfig(v)),
+            StorageValue::ConnectionType(v) => Some(Self::ConnectionType(v)),
+            #[cfg(all(feature = "_ble", feature = "split"))]
+            StorageValue::PeerAddress(v) => Some(Self::PeerAddress(v)),
+            #[cfg(feature = "_ble")]
+            StorageValue::BondInfo(v) => Some(Self::BondInfo(v)),
+            #[cfg(feature = "_ble")]
+            StorageValue::ActiveBleProfile(v) => Some(Self::ActiveBleProfile(v)),
+            StorageValue::UserData(v) => Some(Self::UserData(v)),
+            _ => None,
+        }
+    }
+
+    fn into_storage(self) -> StorageValue {
+        match self {
+            Self::StorageConfig(v) => StorageValue::StorageConfig(v),
+            Self::ConnectionType(v) => StorageValue::ConnectionType(v),
+            #[cfg(all(feature = "_ble", feature = "split"))]
+            Self::PeerAddress(v) => StorageValue::PeerAddress(v),
+            #[cfg(feature = "_ble")]
+            Self::BondInfo(v) => StorageValue::BondInfo(v),
+            #[cfg(feature = "_ble")]
+            Self::ActiveBleProfile(v) => StorageValue::ActiveBleProfile(v),
+            Self::UserData(v) => StorageValue::UserData(v),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(crate) struct BehaviorConfig {
@@ -384,6 +447,19 @@ impl<F: AsyncNorFlash> Storage<F> {
             .fetch_item(&mut self.buffer, &key)
             .await
             .map_err(|e| print_storage_error::<F>(e))
+    }
+
+    async fn fetch_read_value(&mut self, key: StorageKey) -> Result<Option<ReadValue>, ()> {
+        match self.fetch(key).await? {
+            None => Ok(None),
+            Some(value) => match ReadValue::try_from_storage(value) {
+                Some(v) => Ok(Some(v)),
+                None => {
+                    error!("storage::read does not support key {:?}", key);
+                    Err(())
+                }
+            },
+        }
     }
 
     // Like `store`: split first so the future holds the pair, not the pair and `item`.
@@ -559,7 +635,7 @@ impl<F: AsyncNorFlash> crate::core_traits::Runnable for Storage<F> {
                 FlashOperationMessage::Store(item) => {
                     self.put(item).await.map(|_| None).map_err(print_storage_error::<F>)
                 }
-                FlashOperationMessage::Read(key) => self.fetch(key).await,
+                FlashOperationMessage::Read(key) => self.fetch_read_value(key).await,
                 FlashOperationMessage::Reset => {
                     let _ = self.flash.erase_all().await;
                     reboot_keyboard();
@@ -709,7 +785,34 @@ mod tests {
         };
         assert!(write.as_mut().poll(&mut cx).is_pending());
         REPLY.signal((id, Ok(None)));
-        assert!(matches!(write.as_mut().poll(&mut cx), Poll::Ready(Ok(None))));
+        assert!(matches!(write.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+    }
+
+    #[test]
+    fn store_unchecked_with_waits_for_channel_space_without_holding_storage_item() {
+        let mut cx = Context::from_waker(Waker::noop());
+        crate::test_support::clear_flash_channel();
+        for i in 0..crate::FLASH_CHANNEL_SIZE {
+            FLASH_CHANNEL
+                .try_send((FlashOperationMessage::Store(StorageItem::DefaultLayer(i as u8)), None))
+                .unwrap();
+        }
+
+        let mut fut = pin!(store_unchecked_with(9, StorageItem::DefaultLayer));
+        assert!(core::mem::size_of_val(&*fut) < core::mem::size_of::<StorageItem>());
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+
+        let _ = FLASH_CHANNEL.try_receive().unwrap();
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(())));
+
+        let mut last = None;
+        while let Ok((msg, _)) = FLASH_CHANNEL.try_receive() {
+            last = Some(msg);
+        }
+        assert!(matches!(
+            last,
+            Some(FlashOperationMessage::Store(StorageItem::DefaultLayer(9)))
+        ));
     }
 
     // Boxed: the flash part is 16 KB by value and the `new` future copies it several times.
