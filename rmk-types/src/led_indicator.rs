@@ -2,8 +2,6 @@
 //!
 //! This module handles keyboard LED indicators such as Caps Lock, Num Lock,
 //! and Scroll Lock. It provides efficient bitfield operations for these indicators.
-use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
-
 use bitfield_struct::bitfield;
 use postcard::experimental::max_size::MaxSize;
 
@@ -44,41 +42,7 @@ crate::bitfield_named_serde!(LedIndicator, "LedIndicator", {
     kana = with_kana,
 });
 
-impl BitOr for LedIndicator {
-    type Output = Self;
-
-    fn bitor(self, rhs: Self) -> Self::Output {
-        Self::from_bits(self.into_bits() | rhs.into_bits())
-    }
-}
-
-impl BitAnd for LedIndicator {
-    type Output = Self;
-
-    fn bitand(self, rhs: Self) -> Self::Output {
-        Self::from_bits(self.into_bits() & rhs.into_bits())
-    }
-}
-
-impl Not for LedIndicator {
-    type Output = Self;
-
-    fn not(self) -> Self::Output {
-        Self::from_bits(!self.into_bits())
-    }
-}
-
-impl BitAndAssign for LedIndicator {
-    fn bitand_assign(&mut self, rhs: Self) {
-        *self = *self & rhs;
-    }
-}
-
-impl BitOrAssign for LedIndicator {
-    fn bitor_assign(&mut self, rhs: Self) {
-        *self = *self | rhs;
-    }
-}
+crate::bitfield_ops!(LedIndicator);
 
 impl LedIndicator {
     pub const NUM_LOCK: Self = Self::new().with_num_lock(true);
