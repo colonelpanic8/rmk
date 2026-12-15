@@ -36,8 +36,14 @@ use crate::steno::StenoKey;
 ///
 /// Stored as `[u8; 2]` (alignment 1) rather than `u16` (alignment 2) so
 /// [`Action`] stays 3 bytes and [`KeyAction`] stays 8 bytes.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UnicodeIndex([u8; 2]);
+
+impl core::fmt::Debug for UnicodeIndex {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&self.get(), f)
+    }
+}
 
 impl UnicodeIndex {
     pub const fn new(index: u16) -> Self {
