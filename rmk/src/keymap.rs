@@ -600,10 +600,17 @@ impl<'a> KeyMap<'a> {
         inner.update_tri_layer();
     }
 
-    pub(crate) fn auto_mouse_layer_configs(
+    pub(crate) fn auto_mouse_layer_config_len(&self) -> usize {
+        self.inner.borrow().behavior.auto_mouse_layer.len()
+    }
+
+    pub(crate) fn with_auto_mouse_layer_config<R>(
         &self,
-    ) -> heapless::Vec<crate::config::AutoMouseLayerConfig, { crate::MAX_AUTO_MOUSE_LAYERS }> {
-        self.inner.borrow().behavior.auto_mouse_layer.clone()
+        idx: usize,
+        f: impl FnOnce(&crate::config::AutoMouseLayerConfig) -> R,
+    ) -> Option<R> {
+        let inner = self.inner.borrow();
+        inner.behavior.auto_mouse_layer.get(idx).map(f)
     }
 
     /// Whether `layer_num` is set in the layer mask.

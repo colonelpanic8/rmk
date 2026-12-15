@@ -1035,17 +1035,20 @@ impl<'a> Keyboard<'a> {
     /// - reset the combos it shadows
     /// - dispatch its output
     async fn fire_combo(&mut self, idx: usize, at: Instant) {
-        let Some((output, chord)) = self
-            .keymap
-            .with_combos_mut(|combos| combos[idx].as_mut().map(|c| (c.trigger(), c.config.actions.clone())))
-        else {
-            return;
+        let output = {
+            let Some((output, chord)) = self
+                .keymap
+                .with_combos_mut(|combos| combos[idx].as_mut().map(|c| (c.trigger(), c.config.actions.clone())))
+            else {
+                return;
+            };
+            debug!("[Combo] {:?} triggered", output);
+            self.held_buffer
+                .keys
+                .retain(|item| item.state != KeyState::WaitingCombo || !chord.contains(&item.action));
+            self.reset_shadowed_combos(&chord);
+            output
         };
-        debug!("[Combo] {:?} triggered", output);
-        self.held_buffer
-            .keys
-            .retain(|item| item.state != KeyState::WaitingCombo || !chord.contains(&item.action));
-        self.reset_shadowed_combos(&chord);
         self.process_key_action(&output, KeyboardEvent::combo(idx as u8, true), at)
             .await;
     }
@@ -1153,7 +1156,7 @@ impl<'a> Keyboard<'a> {
                 // (e.g. `M+,` and `,+.` both sharing Comma), so collect every combo
                 // output that unwinds — not just the first — otherwise the others
                 // stay stuck on the host.
-                let mut combo_outputs: Vec<(u8, KeyAction), MAX_COMBOS> = Vec::new();
+                let mut released_combos: Vec<u8, MAX_COMBOS> = Vec::new();
                 let mut releasing_triggered_combo = false;
 
                 self.keymap.with_combos_mut(|combos| {
@@ -1167,7 +1170,7 @@ impl<'a> Keyboard<'a> {
                             // Release the combo key, check whether the combo is fully released
                             if combo.update_released(key_action) {
                                 debug!("[Combo] {:?} is released", combo.config.output);
-                                let _ = combo_outputs.push((i as u8, combo.config.output));
+                                let _ = released_combos.push(i as u8);
                             }
                         }
                     }
@@ -1177,9 +1180,14 @@ impl<'a> Keyboard<'a> {
                 // fully unwound, in iteration order. A partial release (combo output
                 // still held) consumes the event without sending anything.
                 if releasing_triggered_combo {
-                    for (idx, output) in &combo_outputs {
-                        self.process_key_action(output, KeyboardEvent::combo(*idx, false), event_time)
-                            .await;
+                    for idx in released_combos {
+                        if let Some(output) = self
+                            .keymap
+                            .with_combos(|combos| combos[idx as usize].as_ref().map(|c| c.config.output))
+                        {
+                            self.process_key_action(&output, KeyboardEvent::combo(idx, false), event_time)
+                                .await;
+                        }
                     }
                     return false;
                 }
