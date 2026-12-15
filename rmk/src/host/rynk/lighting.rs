@@ -484,8 +484,7 @@ impl<'a> RynkLightingController<'a> {
         &self,
         command: RynkLightingCommand,
     ) -> impl Future<Output = LightingResult<LightingState>> {
-        let fut = self.mailbox.request(command);
-        async move { expect_state(fut.await) }
+        futures::FutureExt::map(self.mailbox.request(command), expect_state)
     }
 
     pub(super) fn begin_overlay(
@@ -1178,21 +1177,20 @@ impl<
         &self,
         command: StandardCommand<OVERLAY_CAPACITY, SCENE_CAP, RULE_CAP>,
     ) -> impl Future<Output = LightingResult<StandardReply>> {
-        let fut = self.core.request(command);
-        async move { fut.await.map_err(|error| map_standard_error(error, OVERLAY_CAPACITY)) }
+        futures::FutureExt::map(self.core.request(command), |result| {
+            result.map_err(|error| map_standard_error(error, OVERLAY_CAPACITY))
+        })
     }
 
     fn request_core_state(
         &self,
         command: StandardCommand<OVERLAY_CAPACITY, SCENE_CAP, RULE_CAP>,
     ) -> impl Future<Output = LightingResult<StandardState>> {
-        let fut = self.request_core(command);
-        async move {
-            match fut.await? {
-                StandardReply::State(state) => Ok(state),
-                _ => Err(LightingError::InvalidRequest),
-            }
-        }
+        futures::FutureExt::map(self.core.request(command), |result| match result {
+            Ok(StandardReply::State(state)) => Ok(state),
+            Ok(_) => Err(LightingError::InvalidRequest),
+            Err(error) => Err(map_standard_error(error, OVERLAY_CAPACITY)),
+        })
     }
 
     /// Extension readback shared by discovery and name paging. `None`
