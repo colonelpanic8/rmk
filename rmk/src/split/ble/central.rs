@@ -44,6 +44,10 @@ const CUSTOM_TO_CENTRAL_UUID: u128 = 0x5f2a7c14_9b3e_4a51_8d76_2c1e4b8a6f03;
 #[cfg(feature = "custom_message")]
 const CUSTOM_TO_PERIPHERAL_UUID: u128 = 0x5f2a7c15_9b3e_4a51_8d76_2c1e4b8a6f03;
 
+/// GATT client notification slots per peripheral connection: one for
+/// `message_to_central`, plus one for `custom_to_central` when enabled.
+const SPLIT_GATT_SLOTS: usize = if cfg!(feature = "custom_message") { 2 } else { 1 };
+
 /// Scan for peripheral addresses, connect them, and hand each connection to
 /// that slot's session; sessions report back on `ended`.
 pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds>(
@@ -422,7 +426,7 @@ async fn run_central_manager_task<
     conn: &Connection<'b, P>,
     matrix_config: PeripheralMatrixConfig,
 ) -> Result<(), BleHostError<C::Error>> {
-    let client = GattClient::<C, P, 10>::new(stack, conn).await?;
+    let client = GattClient::<C, P, SPLIT_GATT_SLOTS>::new(stack, conn).await?;
 
     // Split link uses 2M PHY always.
     update_ble_phy(stack, conn, PhyKind::Le2M).await;
@@ -440,7 +444,7 @@ async fn run_central_manager_task<
 }
 
 async fn ble_central_task<'a, C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool>(
-    client: &GattClient<'a, C, P, 10>,
+    client: &GattClient<'a, C, P, SPLIT_GATT_SLOTS>,
     conn: &Connection<'a, P>,
 ) -> Result<(), BleHostError<C::Error>> {
     // Watch for the disconnect; draining the other events keeps the small
@@ -464,7 +468,7 @@ async fn ble_central_task<'a, C: Controller + ControllerCmdAsync<LeSetPhy>, P: P
 /// [`PeripheralManager`] over the GATT link.
 async fn discover_and_run_manager<C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool>(
     id: usize,
-    client: &GattClient<'_, C, P, 10>,
+    client: &GattClient<'_, C, P, SPLIT_GATT_SLOTS>,
     matrix_config: PeripheralMatrixConfig,
 ) -> Result<(), BleHostError<C::Error>> {
     let services = client
@@ -481,23 +485,13 @@ async fn discover_and_run_manager<C: Controller + ControllerCmdAsync<LeSetPhy>, 
     let message_to_peripheral = client
         .characteristic_by_uuid::<GattSplitMessage>(service, &Uuid::new_long(MESSAGE_TO_PERIPHERAL_UUID.to_le_bytes()))
         .await?;
-    info!("Subscribing notifications");
-    let listener = client.subscribe(&message_to_central, false).await?;
-    let split_ble_driver = BleSplitCentralDriver {
-        listener,
-        message_to_peripheral,
-        client,
-    };
-    #[cfg(not(feature = "custom_message"))]
-    PeripheralManager::new(split_ble_driver, id, matrix_config).run().await;
-    // A peripheral built without `custom_message` has no such characteristics;
     #[cfg(feature = "custom_message")]
-    {
+    let (to_central, to_peripheral) = {
         use postcard::experimental::max_size::MaxSize;
 
-        use crate::custom_message::{CustomMessage, CustomMessageTarget, forward, send};
-        use crate::event::publish_event;
+        use crate::custom_message::CustomMessage;
 
+        // A peripheral built without `custom_message` has no such characteristics.
         let to_central = client
             .characteristic_by_uuid::<heapless::Vec<u8, { CustomMessage::POSTCARD_MAX_SIZE }>>(
                 service,
@@ -512,6 +506,23 @@ async fn discover_and_run_manager<C: Controller + ControllerCmdAsync<LeSetPhy>, 
             )
             .await
             .ok();
+        (to_central, to_peripheral)
+    };
+    drop(services);
+    info!("Subscribing notifications");
+    let listener = client.subscribe(&message_to_central, false).await?;
+    let split_ble_driver = BleSplitCentralDriver {
+        listener,
+        message_to_peripheral,
+        client,
+    };
+    #[cfg(not(feature = "custom_message"))]
+    PeripheralManager::new(split_ble_driver, id, matrix_config).run().await;
+    #[cfg(feature = "custom_message")]
+    {
+        use crate::custom_message::{CustomMessage, CustomMessageTarget, forward, send};
+        use crate::event::publish_event;
+
         let mut incoming = match &to_central {
             Some(characteristic) => Some(client.subscribe(characteristic, false).await?),
             None => None,
@@ -564,7 +575,7 @@ async fn discover_and_run_manager<C: Controller + ControllerCmdAsync<LeSetPhy>, 
 struct BleSplitCentralDriver<'a, 'b, 'c, C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool> {
     listener: NotificationListener<'b, { trouble_host::config::GATT_CLIENT_NOTIFICATION_MTU }>,
     message_to_peripheral: Characteristic<GattSplitMessage>,
-    client: &'c GattClient<'a, C, P, 10>,
+    client: &'c GattClient<'a, C, P, SPLIT_GATT_SLOTS>,
 }
 
 impl<'a, 'b, 'c, C: Controller + ControllerCmdAsync<LeSetPhy>, P: PacketPool> SplitReader
