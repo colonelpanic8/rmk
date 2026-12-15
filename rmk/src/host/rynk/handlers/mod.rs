@@ -21,6 +21,13 @@ pub(super) trait Handle<E: Endpoint> {
     async fn handle(&self, req: E::Request) -> Result<E::Response, RynkError>;
 }
 
+/// Purely synchronous fixed-size endpoints. Dispatched through [`serve_sync`]
+/// so their request and response types stay out of the async dispatch state
+/// machine.
+pub(super) trait HandleSync<E: Endpoint> {
+    fn handle_sync(&self, req: E::Request) -> Result<E::Response, RynkError>;
+}
+
 /// Bulk endpoints stream a page straight through the session buffer, so no `Vec`
 /// is ever materialized. Implemented instead of [`Handle`]: a bulk handler needs
 /// the message itself to size its page against the remaining reply window.
@@ -32,6 +39,14 @@ pub(super) trait HandleBulk<E: Endpoint> {
 pub(super) async fn serve<E: Endpoint, T: Handle<E>>(h: &T, msg: &mut RynkMessage<'_>) -> Result<(), RynkError> {
     let req = msg.decode_request::<E::Request>()?;
     let resp = h.handle(req).await?;
+    msg.encode_response(&resp)
+}
+
+/// Answer `msg` in place from a purely synchronous endpoint's handler.
+#[inline(never)]
+pub(super) fn serve_sync<E: Endpoint, T: HandleSync<E>>(h: &T, msg: &mut RynkMessage<'_>) -> Result<(), RynkError> {
+    let req = msg.decode_request::<E::Request>()?;
+    let resp = h.handle_sync(req)?;
     msg.encode_response(&resp)
 }
 

@@ -6,10 +6,10 @@ use rmk_types::protocol::rynk::{GetMorseBulkRequest, RynkError, RynkMessage, Set
 
 use super::super::RynkService;
 use super::bulk::{bulk_page, take_bulk, take_element};
-use super::{Handle, HandleBulk};
+use super::{Handle, HandleBulk, HandleSync};
 
-impl Handle<GetMorse> for RynkService<'_> {
-    async fn handle(&self, idx: u8) -> Result<Morse, RynkError> {
+impl HandleSync<GetMorse> for RynkService<'_> {
+    fn handle_sync(&self, idx: u8) -> Result<Morse, RynkError> {
         self.ctx.get_morse(idx).ok_or(RynkError::Invalid)
     }
 }

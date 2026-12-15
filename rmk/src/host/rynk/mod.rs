@@ -14,7 +14,7 @@ use rmk_types::protocol::rynk::{
     Cmd, Deframer, RYNK_HEADER_SIZE, RynkError, RynkMessage, command, encode_frame, max_wire_size,
 };
 
-use self::handlers::{serve, serve_bulk};
+use self::handlers::{serve, serve_bulk, serve_sync};
 use self::topics::TopicSubscribers;
 use super::context::KeyboardContext;
 use super::lock::HostLock;
@@ -74,6 +74,75 @@ impl<'a> RynkService<'a> {
         }
     }
 
+    /// Dispatch one decoded request into `msg` without generic transport
+    /// parameters so the match state machine is monomorphized once across all
+    /// transports.
+    #[inline(never)]
+    async fn dispatch_request(&self, locker: &HostLock<'_>, msg: &mut RynkMessage<'_>) -> Result<(), RynkError> {
+        let cmd = msg.header().cmd;
+        match cmd {
+            _ if self.requires_unlock(cmd) && !locker.is_unlocked() => Err(RynkError::Locked),
+            Cmd::GetVersion => serve_sync::<command::GetVersion, _>(self, msg),
+            Cmd::GetCapabilities => serve_sync::<command::GetCapabilities, _>(self, msg),
+            Cmd::Reboot => serve_sync::<command::Reboot, _>(self, msg),
+            Cmd::BootloaderJump => serve_sync::<command::BootloaderJump, _>(self, msg),
+            Cmd::StorageReset => serve::<command::StorageReset, _>(self, msg).await,
+            Cmd::GetLockStatus => serve_sync::<command::GetLockStatus, _>(locker, msg),
+            Cmd::UnlockPoll => serve_sync::<command::UnlockPoll, _>(locker, msg),
+            Cmd::Lock => serve_sync::<command::Lock, _>(locker, msg),
+            Cmd::GetDeviceInfo => serve_sync::<command::GetDeviceInfo, _>(self, msg),
+
+            Cmd::GetKeyAction => serve_sync::<command::GetKeyAction, _>(self, msg),
+            Cmd::SetKeyAction => serve::<command::SetKeyAction, _>(self, msg).await,
+            Cmd::GetDefaultLayer => serve_sync::<command::GetDefaultLayer, _>(self, msg),
+            Cmd::SetDefaultLayer => serve::<command::SetDefaultLayer, _>(self, msg).await,
+            Cmd::GetEncoderAction => serve_sync::<command::GetEncoderAction, _>(self, msg),
+            Cmd::SetEncoderAction => serve::<command::SetEncoderAction, _>(self, msg).await,
+            Cmd::GetKeymapBulk => serve_bulk::<command::GetKeymapBulk, _>(self, msg).await,
+            Cmd::SetKeymapBulk => serve_bulk::<command::SetKeymapBulk, _>(self, msg).await,
+
+            Cmd::GetMacro => serve_sync::<command::GetMacro, _>(self, msg),
+            Cmd::SetMacro => serve_bulk::<command::SetMacro, _>(self, msg).await,
+
+            Cmd::GetCombo => serve_sync::<command::GetCombo, _>(self, msg),
+            Cmd::SetCombo => serve::<command::SetCombo, _>(self, msg).await,
+            Cmd::GetComboBulk => serve_bulk::<command::GetComboBulk, _>(self, msg).await,
+            Cmd::SetComboBulk => serve_bulk::<command::SetComboBulk, _>(self, msg).await,
+            Cmd::GetMorse => serve_sync::<command::GetMorse, _>(self, msg),
+            Cmd::SetMorse => serve::<command::SetMorse, _>(self, msg).await,
+            Cmd::GetMorseBulk => serve_bulk::<command::GetMorseBulk, _>(self, msg).await,
+            Cmd::SetMorseBulk => serve_bulk::<command::SetMorseBulk, _>(self, msg).await,
+
+            Cmd::GetFork => serve_sync::<command::GetFork, _>(self, msg),
+            Cmd::SetFork => serve::<command::SetFork, _>(self, msg).await,
+
+            Cmd::GetBehaviorConfig => serve_sync::<command::GetBehaviorConfig, _>(self, msg),
+            Cmd::SetBehaviorConfig => serve::<command::SetBehaviorConfig, _>(self, msg).await,
+
+            Cmd::GetConnectionType => serve_sync::<command::GetConnectionType, _>(self, msg),
+            Cmd::GetConnectionStatus => serve_sync::<command::GetConnectionStatus, _>(self, msg),
+            #[cfg(feature = "_ble")]
+            Cmd::SwitchBleProfile => serve_sync::<command::SwitchBleProfile, _>(self, msg),
+            #[cfg(feature = "_ble")]
+            Cmd::ClearBleProfile => serve_sync::<command::ClearBleProfile, _>(self, msg),
+            #[cfg(feature = "_ble")]
+            Cmd::DisconnectBleProfile => serve_sync::<command::DisconnectBleProfile, _>(self, msg),
+
+            Cmd::GetCurrentLayer => serve_sync::<command::GetCurrentLayer, _>(self, msg),
+            Cmd::GetMatrixState => serve_sync::<command::GetMatrixState, _>(self, msg),
+            Cmd::GetBatteryStatus => serve_sync::<command::GetBatteryStatus, _>(self, msg),
+            #[cfg(feature = "split")]
+            Cmd::GetPeripheralStatus => serve_sync::<command::GetPeripheralStatus, _>(self, msg),
+            Cmd::GetWpm => serve_sync::<command::GetWpm, _>(self, msg),
+            Cmd::GetSleepState => serve_sync::<command::GetSleepState, _>(self, msg),
+            Cmd::GetLedIndicator => serve_sync::<command::GetLedIndicator, _>(self, msg),
+
+            Cmd::GetLayout => serve_sync::<command::GetLayout, _>(self, msg),
+
+            _ => Err(RynkError::UnknownCmd),
+        }
+    }
+
     /// Write one reply. A protocol rejection keeps the session open and returns `false`.
     async fn serve_request<W: Write>(
         &self,
@@ -81,68 +150,7 @@ impl<'a> RynkService<'a> {
         msg: &mut RynkMessage<'_>,
         tx: &mut W,
     ) -> Result<bool, W::Error> {
-        let cmd = msg.header().cmd;
-        let result = match cmd {
-            _ if self.requires_unlock(cmd) && !locker.is_unlocked() => Err(RynkError::Locked),
-            Cmd::GetVersion => serve::<command::GetVersion, _>(self, msg).await,
-            Cmd::GetCapabilities => serve::<command::GetCapabilities, _>(self, msg).await,
-            Cmd::Reboot => serve::<command::Reboot, _>(self, msg).await,
-            Cmd::BootloaderJump => serve::<command::BootloaderJump, _>(self, msg).await,
-            Cmd::StorageReset => serve::<command::StorageReset, _>(self, msg).await,
-            Cmd::GetLockStatus => serve::<command::GetLockStatus, _>(locker, msg).await,
-            Cmd::UnlockPoll => serve::<command::UnlockPoll, _>(locker, msg).await,
-            Cmd::Lock => serve::<command::Lock, _>(locker, msg).await,
-            Cmd::GetDeviceInfo => serve::<command::GetDeviceInfo, _>(self, msg).await,
-
-            Cmd::GetKeyAction => serve::<command::GetKeyAction, _>(self, msg).await,
-            Cmd::SetKeyAction => serve::<command::SetKeyAction, _>(self, msg).await,
-            Cmd::GetDefaultLayer => serve::<command::GetDefaultLayer, _>(self, msg).await,
-            Cmd::SetDefaultLayer => serve::<command::SetDefaultLayer, _>(self, msg).await,
-            Cmd::GetEncoderAction => serve::<command::GetEncoderAction, _>(self, msg).await,
-            Cmd::SetEncoderAction => serve::<command::SetEncoderAction, _>(self, msg).await,
-            Cmd::GetKeymapBulk => serve_bulk::<command::GetKeymapBulk, _>(self, msg).await,
-            Cmd::SetKeymapBulk => serve_bulk::<command::SetKeymapBulk, _>(self, msg).await,
-
-            Cmd::GetMacro => serve::<command::GetMacro, _>(self, msg).await,
-            Cmd::SetMacro => serve::<command::SetMacro, _>(self, msg).await,
-
-            Cmd::GetCombo => serve::<command::GetCombo, _>(self, msg).await,
-            Cmd::SetCombo => serve::<command::SetCombo, _>(self, msg).await,
-            Cmd::GetComboBulk => serve_bulk::<command::GetComboBulk, _>(self, msg).await,
-            Cmd::SetComboBulk => serve_bulk::<command::SetComboBulk, _>(self, msg).await,
-            Cmd::GetMorse => serve::<command::GetMorse, _>(self, msg).await,
-            Cmd::SetMorse => serve::<command::SetMorse, _>(self, msg).await,
-            Cmd::GetMorseBulk => serve_bulk::<command::GetMorseBulk, _>(self, msg).await,
-            Cmd::SetMorseBulk => serve_bulk::<command::SetMorseBulk, _>(self, msg).await,
-
-            Cmd::GetFork => serve::<command::GetFork, _>(self, msg).await,
-            Cmd::SetFork => serve::<command::SetFork, _>(self, msg).await,
-
-            Cmd::GetBehaviorConfig => serve::<command::GetBehaviorConfig, _>(self, msg).await,
-            Cmd::SetBehaviorConfig => serve::<command::SetBehaviorConfig, _>(self, msg).await,
-
-            Cmd::GetConnectionType => serve::<command::GetConnectionType, _>(self, msg).await,
-            Cmd::GetConnectionStatus => serve::<command::GetConnectionStatus, _>(self, msg).await,
-            #[cfg(feature = "_ble")]
-            Cmd::SwitchBleProfile => serve::<command::SwitchBleProfile, _>(self, msg).await,
-            #[cfg(feature = "_ble")]
-            Cmd::ClearBleProfile => serve::<command::ClearBleProfile, _>(self, msg).await,
-            #[cfg(feature = "_ble")]
-            Cmd::DisconnectBleProfile => serve::<command::DisconnectBleProfile, _>(self, msg).await,
-
-            Cmd::GetCurrentLayer => serve::<command::GetCurrentLayer, _>(self, msg).await,
-            Cmd::GetMatrixState => serve::<command::GetMatrixState, _>(self, msg).await,
-            Cmd::GetBatteryStatus => serve::<command::GetBatteryStatus, _>(self, msg).await,
-            #[cfg(feature = "split")]
-            Cmd::GetPeripheralStatus => serve::<command::GetPeripheralStatus, _>(self, msg).await,
-            Cmd::GetWpm => serve::<command::GetWpm, _>(self, msg).await,
-            Cmd::GetSleepState => serve::<command::GetSleepState, _>(self, msg).await,
-            Cmd::GetLedIndicator => serve::<command::GetLedIndicator, _>(self, msg).await,
-
-            Cmd::GetLayout => serve::<command::GetLayout, _>(self, msg).await,
-
-            _ => Err(RynkError::UnknownCmd),
-        };
+        let result = crate::poll_separately(core::pin::pin!(self.dispatch_request(locker, msg))).await;
         match result {
             Ok(()) => {
                 tx.write_all(msg.frame()).await?;
