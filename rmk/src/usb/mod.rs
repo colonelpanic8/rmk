@@ -109,11 +109,7 @@ impl<'d, D: Driver<'d>> UsbKeyboardWriter<'_, 'd, D> {
         }
     }
 
-    async fn write_composite<R: AsInputReport>(
-        &mut self,
-        kind: CompositeReportType,
-        report: &R,
-    ) -> Result<usize, HidError> {
+    async fn write_composite(&mut self, kind: CompositeReportType, report: &Report) -> Result<usize, HidError> {
         let mut buf = [0u8; COMPOSITE_WRITE_SIZE];
         buf[0] = kind as u8;
         let n = report
@@ -148,9 +144,9 @@ impl<'d, D: Driver<'d>> HidWriterTrait for UsbKeyboardWriter<'_, 'd, D> {
                     .map_err(HidError::UsbEndpointError)?;
                 Ok(n)
             }
-            Report::MouseReport(r) => self.write_composite(CompositeReportType::Mouse, r).await,
-            Report::MediaKeyboardReport(r) => self.write_composite(CompositeReportType::Media, r).await,
-            Report::SystemControlReport(r) => self.write_composite(CompositeReportType::System, r).await,
+            Report::MouseReport(_) => self.write_composite(CompositeReportType::Mouse, report).await,
+            Report::MediaKeyboardReport(_) => self.write_composite(CompositeReportType::Media, report).await,
+            Report::SystemControlReport(_) => self.write_composite(CompositeReportType::System, report).await,
             #[cfg(feature = "steno")]
             Report::StenoReport(steno_report) => {
                 let mut buf: [u8; 9] = [0; 9];
