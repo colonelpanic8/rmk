@@ -28,19 +28,20 @@ use rmk_types::protocol::rynk::{
     AbortLightingSceneReplaceRequest, AutoMouseLayerConfigState, BeginLightingOverlayReplaceRequest,
     BeginLightingRuntimeConditionalSceneReplaceRequest, BeginLightingSceneReplaceRequest, BehaviorConfig,
     BehaviorOptions, BleName, BuildInfo, ClearLightingOverlayRequest, Cmd, CommitLightingOverlayReplaceRequest,
-    CommitLightingRuntimeConditionalSceneReplaceRequest, CommitLightingSceneReplaceRequest, DeviceCapabilities,
-    DeviceDataDescriptor, DeviceDataRecord, DeviceInfo, GetComboBulkRequest, GetComboBulkResponse,
-    GetComboDefinitionBulkResponse, GetEncoderRequest, GetKeymapBulkRequest, GetKeymapBulkResponse,
-    GetMorseBulkRequest, GetMorseBulkResponse, GetMorseProfileBulkRequest, GetMorseProfileBulkResponse,
-    GetMorseProfileStateRequest, KeyPosition, LIGHTING_RULE_PAGE_BYTES, LayerMetadata, LayerState,
-    LightingAdvancedRuntimeConditionalScenesPage, LightingCapabilities, LightingCompiledSceneStatus,
+    CommitLightingProgramRequest, CommitLightingRuntimeConditionalSceneReplaceRequest,
+    CommitLightingSceneReplaceRequest, DeviceCapabilities, DeviceDataDescriptor, DeviceDataRecord, DeviceInfo,
+    GetComboBulkRequest, GetComboBulkResponse, GetComboDefinitionBulkResponse, GetEncoderRequest, GetKeymapBulkRequest,
+    GetKeymapBulkResponse, GetMorseBulkRequest, GetMorseBulkResponse, GetMorseProfileBulkRequest,
+    GetMorseProfileBulkResponse, GetMorseProfileStateRequest, KeyPosition, LIGHTING_RULE_PAGE_BYTES, LayerMetadata,
+    LayerState, LightingAdvancedRuntimeConditionalScenesPage, LightingCapabilities, LightingCompiledSceneStatus,
     LightingCompiledScenesPage, LightingConditionalSceneStatus, LightingConditionalScenesPage,
     LightingExtendedRuntimeConditionalScenesPage, LightingExtension, LightingExtensionLayers,
     LightingExtensionNameKind, LightingExtensionNamesPage, LightingExtensionNamesRequest, LightingExtensionParamsPage,
     LightingExtensionParamsRequest, LightingFramePage, LightingFrameRequest, LightingKeysPage, LightingLed,
     LightingLedsPage, LightingMatrixPosition, LightingOutputModeState, LightingOutputsPage, LightingOverlayPage,
     LightingOverlayPageRequest, LightingOverlayTransaction, LightingPageRequest, LightingPhysicalKeysPage,
-    LightingReplicaStatus, LightingResult, LightingRoutesPage, LightingRule, LightingRuleStatus, LightingRulesPage,
+    LightingProgramChunk, LightingProgramChunkRequest, LightingProgramStatus, LightingReplicaStatus, LightingResult,
+    LightingRoutesPage, LightingRule, LightingRuleStatus, LightingRulesPage,
     LightingRuntimeConditionalScenePageRequest, LightingRuntimeConditionalSceneStatus,
     LightingRuntimeConditionalSceneTransaction, LightingRuntimeConditionalScenesPage, LightingScenePageRequest,
     LightingSceneStatus, LightingSceneTransaction, LightingScenesPage, LightingState, LightingZone, LightingZoneId,
@@ -48,16 +49,16 @@ use rmk_types::protocol::rynk::{
     MorseHoldTriggerPositionState, MorseProfileEntry, MorseProfileState, PeripheralStatus, PointingCapabilities,
     PointingConfig, ProtocolVersion, PutLightingAdvancedRuntimeConditionalSceneChunkRequest,
     PutLightingExtendedRuntimeConditionalSceneChunkRequest, PutLightingOverlayChunkRequest,
-    PutLightingRuleChunkRequest, PutLightingRuntimeConditionalSceneChunkRequest, PutLightingSceneChunkRequest,
-    SetAutoMouseLayerConfigsRequest, SetComboBulkRequest, SetComboDefinitionBulkRequest, SetComboDefinitionRequest,
-    SetComboRequest, SetEncoderRequest, SetForkRequest, SetKeyRequest, SetKeymapBulkRequest, SetLayerMetadataRequest,
-    SetLightingExtensionLayersRequest, SetLightingExtensionParamRequest, SetLightingExtensionStateRequest,
-    SetLightingLayerPolicyRequest, SetLightingOutputModeRequest, SetLightingOverlayRequest,
-    SetLightingSceneCellRequest, SetLightingStateRequest, SetLightingWakeLayersRequest, SetMacroRequest,
-    SetMorseBulkRequest, SetMorseHoldTriggerPositionsRequest, SetMorseProfileBulkRequest, SetMorseProfileEntryRequest,
-    SetMorseProfileRequest, SetMorseRequest, SetPointingConfigRequest, SplitCentralLatencyPolicy,
-    SplitCentralLatencyState, SplitTransportForce, SplitTransportState, StorageResetMode, UnsetLightingOverlayRequest,
-    UnsetLightingSceneCellRequest, command,
+    PutLightingProgramChunkRequest, PutLightingRuleChunkRequest, PutLightingRuntimeConditionalSceneChunkRequest,
+    PutLightingSceneChunkRequest, SetAutoMouseLayerConfigsRequest, SetComboBulkRequest, SetComboDefinitionBulkRequest,
+    SetComboDefinitionRequest, SetComboRequest, SetEncoderRequest, SetForkRequest, SetKeyRequest, SetKeymapBulkRequest,
+    SetLayerMetadataRequest, SetLightingExtensionLayersRequest, SetLightingExtensionParamRequest,
+    SetLightingExtensionStateRequest, SetLightingLayerPolicyRequest, SetLightingOutputModeRequest,
+    SetLightingOverlayRequest, SetLightingSceneCellRequest, SetLightingStateRequest, SetLightingWakeLayersRequest,
+    SetMacroRequest, SetMorseBulkRequest, SetMorseHoldTriggerPositionsRequest, SetMorseProfileBulkRequest,
+    SetMorseProfileEntryRequest, SetMorseProfileRequest, SetMorseRequest, SetPointingConfigRequest,
+    SplitCentralLatencyPolicy, SplitCentralLatencyState, SplitTransportForce, SplitTransportState, StorageResetMode,
+    UnsetLightingOverlayRequest, UnsetLightingSceneCellRequest, command,
 };
 #[cfg(feature = "alloc")]
 use rmk_types::protocol::rynk::{RYNK_HEADER_SIZE, RynkError, max_wire_size};
@@ -1224,6 +1225,39 @@ impl Client {
     ) -> Result<LightingRuntimeConditionalSceneTransaction, RynkHostError> {
         self.require_lighting(Cmd::BeginLightingRuleReplace)?;
         Self::flatten_lighting(self.request::<command::BeginLightingRuleReplace>(&request).await?)
+    }
+
+    /// The effect program the board's extension effects run, and the largest
+    /// it accepts. `Unsupported` when the board runs no effect programs;
+    /// older firmware answers `UnknownCmd`.
+    pub async fn get_lighting_program_status(&self) -> Result<LightingProgramStatus, RynkHostError> {
+        self.require_lighting(Cmd::GetLightingProgramStatus)?;
+        Self::flatten_lighting(self.request::<command::GetLightingProgramStatus>(&()).await?)
+    }
+
+    pub async fn get_lighting_program_chunk(
+        &self,
+        request: LightingProgramChunkRequest,
+    ) -> Result<LightingProgramChunk, RynkHostError> {
+        self.require_lighting(Cmd::GetLightingProgramChunk)?;
+        Self::flatten_lighting(self.request::<command::GetLightingProgramChunk>(&request).await?)
+    }
+
+    pub async fn put_lighting_program_chunk(
+        &self,
+        request: PutLightingProgramChunkRequest,
+    ) -> Result<(), RynkHostError> {
+        self.require_lighting(Cmd::PutLightingProgramChunk)?;
+        Self::flatten_lighting(self.request::<command::PutLightingProgramChunk>(&request).await?)
+    }
+
+    /// Load the staged program if its CRC-32 matches; `len` `0` unloads it.
+    pub async fn commit_lighting_program(
+        &self,
+        request: CommitLightingProgramRequest,
+    ) -> Result<LightingProgramStatus, RynkHostError> {
+        self.require_lighting(Cmd::CommitLightingProgram)?;
+        Self::flatten_lighting(self.request::<command::CommitLightingProgram>(&request).await?)
     }
 
     pub async fn put_lighting_rule_chunk(&self, request: PutLightingRuleChunkRequest) -> Result<(), RynkHostError> {
