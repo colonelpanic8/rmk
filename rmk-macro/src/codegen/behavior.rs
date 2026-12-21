@@ -522,7 +522,11 @@ fn expand_auto_mouse_layer(auto_mouse_layer: &[AutoMouseLayer]) -> proc_macro2::
     }
 }
 
+/// Statements filling `behavior_config.mouse_layer_scale` in place.
 fn expand_mouse_layer_scale(mouse_layer_scale: &[MouseLayerScale]) -> proc_macro2::TokenStream {
+    if mouse_layer_scale.is_empty() {
+        return quote! {};
+    }
     let entries = mouse_layer_scale.iter().map(|cfg| {
         let layer = cfg.layer;
         let move_scale = cfg.move_scale;
@@ -536,7 +540,7 @@ fn expand_mouse_layer_scale(mouse_layer_scale: &[MouseLayerScale]) -> proc_macro
         }
     });
     quote! {
-        ::rmk::heapless::Vec::from_iter([#(#entries),*])
+        #( let _ = behavior_config.mouse_layer_scale.push(#entries); )*
     }
 }
 
@@ -586,9 +590,9 @@ pub(crate) fn expand_behavior_config(behavior: &Behavior) -> proc_macro2::TokenS
         behavior_config.one_shot = #one_shot;
         behavior_config.one_shot_modifiers = #one_shot_modifiers;
         behavior_config.keyboard_macros = #macros;
-        behavior_config.mouse_layer_scale = #mouse_layer_scale;
         behavior_config.unicode = #unicode;
         #auto_mouse_layer
+        #mouse_layer_scale
         #combos
         #forks
         #morse
