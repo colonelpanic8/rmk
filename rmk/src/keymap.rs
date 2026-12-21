@@ -864,6 +864,18 @@ impl<'a> KeyMap<'a> {
         inner.behavior.unicode.mode
     }
 
+    /// The profile set on a tap-hold or morse key itself, if it has one.
+    /// Fields it leaves unset come from the default profile.
+    pub(crate) fn key_morse_profile(&self, key_action: &KeyAction) -> Option<MorseProfile> {
+        match key_action {
+            KeyAction::TapHold(_, _, idx) => Some(self.morse_profile(*idx)),
+            KeyAction::Morse(idx) => {
+                self.inner.borrow().behavior.morse.morses.get(*idx as usize).map(|morse| morse.profile)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn mouse_key_config(&self) -> MouseKeyConfig {
         self.inner.borrow().behavior.mouse_key
     }
