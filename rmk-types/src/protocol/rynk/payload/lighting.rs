@@ -830,6 +830,7 @@ wire_type! { @owned
     /// One tagged, length-delimited predicate body.
     pub struct LightingPredicate {
         pub tag: u8,
+        #[cfg_attr(feature = "wasm", tsify(type = "number[]"))]
         pub body: Vec<u8, LIGHTING_PREDICATE_BODY_MAX>,
     }
 }
@@ -845,6 +846,7 @@ wire_type! { @owned
     pub struct LightingRule {
         pub led_id: LightingLedId,
         pub effect: LightingEffect,
+        #[cfg_attr(feature = "wasm", tsify(type = "LightingPredicate[]"))]
         pub predicates: Vec<LightingPredicate, LIGHTING_RULE_MAX_PREDICATES>,
     }
 }
@@ -986,6 +988,7 @@ pub enum LightingRulePredicate {
     SplitTransport(LightingSplitTransportCondition),
     Unknown {
         tag: u8,
+        #[cfg_attr(feature = "wasm", tsify(type = "number[]"))]
         body: Vec<u8, LIGHTING_PREDICATE_BODY_MAX>,
     },
 }
@@ -1384,6 +1387,7 @@ wire_type! { @owned
         pub total_count: u16,
         pub offset: u16,
         pub count: u8,
+        #[cfg_attr(feature = "wasm", tsify(type = "number[]"))]
         pub rules: Vec<u8, LIGHTING_RULE_PAGE_BYTES>,
     }
 }
@@ -1503,6 +1507,7 @@ wire_type! { @owned
         pub transaction_id: u32,
         pub offset: u16,
         pub count: u8,
+        #[cfg_attr(feature = "wasm", tsify(type = "number[]"))]
         pub rules: Vec<u8, LIGHTING_RULE_PAGE_BYTES>,
     }
 }
