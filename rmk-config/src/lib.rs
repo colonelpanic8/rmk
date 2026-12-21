@@ -549,6 +549,13 @@ macro_rules! define_event_config {
                 EVENT_CONFIG_DEFAULTS.clone()
             }
         }
+
+        impl EventConfig {
+            /// Every event channel with its name, in declaration order.
+            pub(crate) fn into_channels(self) -> Vec<(&'static str, EventChannelConfig)> {
+                vec![$((stringify!($field), self.$field),)*]
+            }
+        }
     };
 }
 
