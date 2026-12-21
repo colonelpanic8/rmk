@@ -1834,6 +1834,7 @@ wire_type! { @owned
         pub offset: u16,
         pub total: u16,
         pub crc: u32,
+        #[cfg_attr(feature = "wasm", tsify(type = "number[]"))]
         pub bytes: Vec<u8, LIGHTING_PROGRAM_CHUNK>,
     }
 }
@@ -1848,6 +1849,7 @@ wire_type! { @owned
     /// Stages bytes of the next effect program at `offset`.
     pub struct PutLightingProgramChunkRequest {
         pub offset: u16,
+        #[cfg_attr(feature = "wasm", tsify(type = "number[]"))]
         pub bytes: Vec<u8, LIGHTING_PROGRAM_CHUNK>,
     }
 }
