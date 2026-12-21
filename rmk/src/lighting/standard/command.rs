@@ -556,6 +556,7 @@ impl<const OVERLAY_CAP: usize, const SCENE_CAP: usize, const RULE_CAP: usize>
                 revision: _,
                 mutable: _,
                 output_mode: _,
+                wake_layers: _,
                 overlay: _,
                 scenes: _,
                 runtime_conditional_scenes: _,
@@ -575,6 +576,7 @@ impl<const OVERLAY_CAP: usize, const SCENE_CAP: usize, const RULE_CAP: usize>
                 background: BackgroundState::default(),
             });
             core::ptr::addr_of_mut!((*dst).output_mode).write(OutputMode::AlwaysOn);
+            core::ptr::addr_of_mut!((*dst).wake_layers).write(0);
             OverlayBatch::init_empty_in_place(core::ptr::addr_of_mut!((*dst).overlay));
             SceneTable::init_empty_in_place(core::ptr::addr_of_mut!((*dst).scenes));
             RuntimeConditionalSceneTable::init_empty_in_place(core::ptr::addr_of_mut!(
