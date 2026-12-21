@@ -365,9 +365,9 @@ impl KeyMapInner<'_> {
         self.behavior.default_layer
     }
 
-    fn replace_layer_cache(&mut self, source: KeyboardEventSource, layer: u8) -> u8 {
-        let default_layer = self.behavior.default_layer;
-        let cache = match source {
+    /// The slot remembering which layer a key was pressed on, for sources that have one.
+    fn layer_cache_slot(&mut self, source: KeyboardEventSource) -> Option<&mut u8> {
+        match source {
             KeyboardEventSource::Key(key_pos) => {
                 let ci = self.cache_index(key_pos.row as usize, key_pos.col as usize);
                 self.layer_cache.get_mut(ci)
@@ -385,8 +385,13 @@ impl KeyMapInner<'_> {
             | KeyboardEventSource::Macro
             | KeyboardEventSource::Virtual(_)
             | KeyboardEventSource::KeyCode(_) => None,
-        };
-        cache.map_or(default_layer, |cache| core::mem::replace(cache, layer))
+        }
+    }
+
+    fn replace_layer_cache(&mut self, source: KeyboardEventSource, layer: u8) -> u8 {
+        let default_layer = self.behavior.default_layer;
+        self.layer_cache_slot(source)
+            .map_or(default_layer, |cache| core::mem::replace(cache, layer))
     }
 
     fn update_fn_layer_state(&mut self) {
@@ -404,39 +409,16 @@ impl KeyMapInner<'_> {
         self.publish_layer_change();
     }
 
-    fn activate_layer(&mut self, layer_num: u8) {
-        if layer_num as usize >= self.num_layer {
+    /// Switch a layer on or off; `None` toggles it.
+    fn set_layer(&mut self, layer_num: u8, active: Option<bool>) {
+        let Some(state) = self.layer_state.get_mut(layer_num as usize) else {
             warn!(
                 "Not a valid layer {}, keyboard supports only {} layers",
                 layer_num, self.num_layer
             );
             return;
-        }
-        self.layer_state[layer_num as usize] = true;
-        self.update_tri_layer();
-    }
-
-    fn deactivate_layer(&mut self, layer_num: u8) {
-        if layer_num as usize >= self.num_layer {
-            warn!(
-                "Not a valid layer {}, keyboard supports only {} layers",
-                layer_num, self.num_layer
-            );
-            return;
-        }
-        self.layer_state[layer_num as usize] = false;
-        self.update_tri_layer();
-    }
-
-    fn toggle_layer(&mut self, layer_num: u8) {
-        if layer_num as usize >= self.num_layer {
-            warn!(
-                "Not a valid layer {}, keyboard supports only {} layers",
-                layer_num, self.num_layer
-            );
-            return;
-        }
-        self.layer_state[layer_num as usize] = !self.layer_state[layer_num as usize];
+        };
+        *state = active.unwrap_or(!*state);
         self.update_tri_layer();
     }
 }
@@ -564,27 +546,11 @@ impl<'a> KeyMap<'a> {
 
     /// The layer a held key came from. Combos and macros use the top active layer.
     pub(crate) fn pressed_layer(&self, source: KeyboardEventSource) -> u8 {
-        let inner = self.inner.borrow();
-        let cache = match source {
-            KeyboardEventSource::Key(key_pos) => {
-                let ci = inner.cache_index(key_pos.row as usize, key_pos.col as usize);
-                inner.layer_cache.get(ci)
-            }
-            KeyboardEventSource::RotaryEncoder(encoder_pos) if encoder_pos.direction != Direction::None => {
-                let ci = inner.encoder_cache_index(encoder_pos.id as usize, encoder_pos.direction as usize);
-                inner.encoder_layer_cache.get(ci)
-            }
-            KeyboardEventSource::Touch(touch_pos) => {
-                let ci = inner.touch_cache_index(touch_pos.id as usize, touch_pos.gesture);
-                inner.touch_layer_cache.get(ci)
-            }
-            KeyboardEventSource::RotaryEncoder(_)
-            | KeyboardEventSource::Combo(_)
-            | KeyboardEventSource::Macro
-            | KeyboardEventSource::Virtual(_)
-            | KeyboardEventSource::KeyCode(_) => None,
-        };
-        cache.copied().unwrap_or_else(|| inner.get_activated_layer())
+        let mut inner = self.inner.borrow_mut();
+        match inner.layer_cache_slot(source) {
+            Some(layer) => *layer,
+            None => inner.get_activated_layer(),
+        }
     }
 
     /// Read the action currently bound to a `(layer, row, col)` position.
@@ -609,15 +575,15 @@ impl<'a> KeyMap<'a> {
     }
 
     pub(crate) fn activate_layer(&self, layer_num: u8) {
-        self.inner.borrow_mut().activate_layer(layer_num);
+        self.inner.borrow_mut().set_layer(layer_num, Some(true));
     }
 
     pub(crate) fn deactivate_layer(&self, layer_num: u8) {
-        self.inner.borrow_mut().deactivate_layer(layer_num);
+        self.inner.borrow_mut().set_layer(layer_num, Some(false));
     }
 
     pub(crate) fn toggle_layer(&self, layer_num: u8) {
-        self.inner.borrow_mut().toggle_layer(layer_num);
+        self.inner.borrow_mut().set_layer(layer_num, None);
     }
 
     /// Activate `layer_num` only if it is currently inactive.
