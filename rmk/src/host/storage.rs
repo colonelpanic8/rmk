@@ -28,8 +28,9 @@ impl<F: AsyncNorFlash> Storage<F> {
 
         // Which profile slots storage spoke for, so a slot whose profile was stored without a
         // name gets a generated one below, while a stored empty name still means "vacant".
-        let mut stored_profile = [false; crate::MAX_MORSE_PROFILES];
-        let mut stored_name = [false; crate::MAX_MORSE_PROFILES];
+        const PROFILE_BITSET_LEN: usize = crate::MAX_MORSE_PROFILES.div_ceil(8);
+        let mut stored_profile = [0u8; PROFILE_BITSET_LEN];
+        let mut stored_name = [0u8; PROFILE_BITSET_LEN];
 
         let mut records_read = 0u32;
         while let Some((key, value)) = key_iterator.next::<StorageValue>(&mut self.buffer).await? {
@@ -124,7 +125,7 @@ impl<F: AsyncNorFlash> Storage<F> {
                             profiles.resize(idx + 1, MorseProfile::default()).ok();
                         }
                         profiles[idx] = profile;
-                        stored_profile[idx] = true;
+                        stored_profile[idx / 8] |= 1 << (idx % 8);
                     }
                 }
                 (StorageKey::MorseProfileName(idx), StorageValue::MorseProfileName(name)) => {
@@ -138,7 +139,7 @@ impl<F: AsyncNorFlash> Storage<F> {
                             morse.profile_names.resize(idx + 1, MorseProfileName::new()).ok();
                         }
                         morse.profile_names[idx] = name;
-                        stored_name[idx] = true;
+                        stored_name[idx / 8] |= 1 << (idx % 8);
                     }
                 }
                 _ => {}
@@ -154,7 +155,9 @@ impl<F: AsyncNorFlash> Storage<F> {
         // A profile written before names existed occupies its slot under a generated name.
         for idx in 0..crate::MAX_MORSE_PROFILES {
             let names = &mut behavior.morse.profile_names;
-            if stored_profile[idx] && !stored_name[idx] && names.get(idx).is_none_or(|name| name.is_empty()) {
+            let has_profile = stored_profile[idx / 8] & (1 << (idx % 8)) != 0;
+            let has_name = stored_name[idx / 8] & (1 << (idx % 8)) != 0;
+            if has_profile && !has_name && names.get(idx).is_none_or(|name| name.is_empty()) {
                 let mut name = MorseProfileName::new();
                 write!(name, "profile_{idx:03}").expect("generated profile name fits");
                 if idx >= names.len() {

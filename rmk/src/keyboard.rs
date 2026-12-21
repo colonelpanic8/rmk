@@ -1764,7 +1764,7 @@ impl<'a> Keyboard<'a> {
                     let mode = self.keymap.cycle_unicode_mode();
                     info!("Unicode input mode: {:?}", mode);
                     #[cfg(feature = "storage")]
-                    crate::storage::store_unchecked(crate::storage::StorageItem::UnicodeMode(mode)).await;
+                    crate::storage::store_unchecked_with(mode, crate::storage::StorageItem::UnicodeMode).await;
                 }
             }
             KeyboardAction::ComboOn => self.combo_on = true,
