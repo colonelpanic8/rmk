@@ -10,7 +10,7 @@ use core::cell::{Cell, RefCell};
 use core::num::NonZeroU32;
 
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
-use embassy_sync::channel::Channel;
+use embassy_sync::channel::{Channel, TrySendError};
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use heapless::{String, Vec};
@@ -29,13 +29,15 @@ use rmk_types::protocol::rynk::{
     LightingExtensionNameKind, LightingExtensionNamesPage, LightingExtensionParam, LightingExtensionParamsPage,
     LightingExtensionState as WireExtensionState, LightingLayerPolicy, LightingMutableState,
     LightingOutputMode as WireLightingOutputMode, LightingOutputModeIndicator as WireLightingOutputModeIndicator,
-    LightingOutputModeState, LightingOverlayCell, LightingOverlayPage, LightingResult, LightingRgb8, LightingRule,
+    LightingOutputModeState, LightingOverlayCell, LightingOverlayPage, LightingOverlayTransaction,
+    LightingOverlayTransactionResult, LightingResult, LightingRgb8, LightingRule,
     LightingRulesPage, LightingRuntimeConditionalSceneTransaction, LightingSceneCell, LightingSceneTransaction,
-    LightingScenesPage, LightingState,
+    LightingScenesPage, LightingState, LightingUnitResult,
 };
 
 use crate::RawMutex;
 use crate::core_traits::Runnable;
+use crate::lighting::packed::PackedRules;
 use crate::lighting::{
     BackgroundMode, BackgroundState, BuiltinEffect, ConditionalSceneCell, FramePage, LayerPolicy, LayerState, LedId,
     LightingControls, LightingMailbox, LightingNodeId, LightingRouting, LightingTopology, OVERLAY_CHUNK_SIZE,
@@ -64,7 +66,9 @@ const _: () = core::assert!(
 /// host service and every transport generic.
 pub const RYNK_LIGHTING_TRANSACTION_CAPACITY: usize = 64;
 
-const RYNK_LIGHTING_COMMAND_CAPACITY: usize = 4;
+pub(super) const OVERLAY_TRANSACTION_TIMEOUT_MS: u64 = 5_000;
+
+const RYNK_LIGHTING_COMMAND_CAPACITY: usize = 1;
 
 /// How long a remote-frame fetch waits before reporting the node unavailable.
 ///
@@ -267,7 +271,7 @@ pub struct RynkLightingController<'a> {
     /// with `Unsupported`.
     pub(super) scene_capacity: u16,
     pub(super) runtime_conditional_scene_capacity: u16,
-    pub(super) conditional_scenes: &'a [ConditionalSceneCell<BuiltinEffect>],
+    pub(super) conditional_scenes: PackedRules<'a>,
     pub(super) controls: LightingControls,
     /// Whether the board wired a host-selectable extension source; gates the
     /// `EXTENSION_EFFECTS` capability bit and the extension endpoints.
@@ -298,7 +302,7 @@ impl<'a> RynkLightingController<'a> {
             },
             scene_capacity: 0,
             runtime_conditional_scene_capacity: 0,
-            conditional_scenes: &[],
+            conditional_scenes: PackedRules::EMPTY,
             controls: LightingControls {
                 output_toggle_user_action: None,
                 output_mode_cycle_user_action: None,
@@ -399,7 +403,7 @@ impl<'a> RynkLightingController<'a> {
     }
 
     /// Advertise immutable conditional scenes compiled from board config.
-    pub const fn with_conditional_scenes(mut self, scenes: &'a [ConditionalSceneCell<BuiltinEffect>]) -> Self {
+    pub const fn with_conditional_scenes(mut self, scenes: PackedRules<'a>) -> Self {
         self.conditional_scenes = scenes;
         self
     }
@@ -468,21 +472,47 @@ impl<'a> RynkLightingController<'a> {
         })
     }
 
-    pub(super) async fn request(&self, command: RynkLightingCommand) -> LightingResult<RynkLightingReadback> {
-        self.mailbox.request(command).await
+    pub(super) fn request(
+        &self,
+        command: RynkLightingCommand,
+    ) -> impl Future<Output = LightingResult<RynkLightingReadback>> {
+        self.mailbox.request(command)
     }
 
     /// Request expecting authoritative state readback.
-    pub(super) async fn request_state(&self, command: RynkLightingCommand) -> LightingResult<LightingState> {
-        expect_state(self.mailbox.request(command).await)
+    pub(super) fn request_state(
+        &self,
+        command: RynkLightingCommand,
+    ) -> impl Future<Output = LightingResult<LightingState>> {
+        futures::FutureExt::map(self.mailbox.request(command), expect_state)
     }
 
-    pub(super) async fn replace_overlay(
+    pub(super) fn begin_overlay(
         &self,
         expected_revision: u32,
-        cells: &Vec<LightingOverlayCell, RYNK_LIGHTING_TRANSACTION_CAPACITY>,
-    ) -> LightingResult<LightingState> {
-        expect_state(self.mailbox.request_replace(expected_revision, cells).await)
+        cell_count: u16,
+        now_ms: u64,
+    ) -> LightingOverlayTransactionResult {
+        self.mailbox
+            .begin_overlay(expected_revision, cell_count, self.overlay_capacity, now_ms)
+    }
+
+    pub(super) fn put_overlay_chunk(
+        &self,
+        transaction_id: u32,
+        offset: u16,
+        cells: &[LightingOverlayCell],
+        now_ms: u64,
+    ) -> LightingUnitResult {
+        self.mailbox.put_overlay_chunk(transaction_id, offset, cells, now_ms)
+    }
+
+    pub(super) async fn commit_overlay(&self, transaction_id: u32, now_ms: u64) -> LightingResult<LightingState> {
+        self.mailbox.commit_overlay(transaction_id, now_ms).await
+    }
+
+    pub(super) fn abort_overlay(&self, transaction_id: u32, now_ms: u64) -> LightingUnitResult {
+        self.mailbox.abort_overlay(transaction_id, now_ms)
     }
 }
 
@@ -542,14 +572,67 @@ pub struct RynkLightingMailbox {
     response: Signal<RawMutex, Vec<MailboxResponse, 1>>,
     caller: Mutex<RawMutex, ()>,
     next_id: BlockingMutex<RawMutex, Cell<u32>>,
-    replacement: BlockingMutex<RawMutex, RefCell<Option<StagedReplacement>>>,
+    overlay: BlockingMutex<RawMutex, RefCell<LightingTransactionState>>,
     replacement_ready: Signal<RawMutex, ()>,
     replacement_available: Signal<RawMutex, ()>,
 }
 
-struct StagedReplacement {
+pub(in crate::host::rynk) struct ActiveOverlayTransaction {
+    pub(in crate::host::rynk) id: u32,
+    pub(in crate::host::rynk) expected_revision: u32,
+    pub(in crate::host::rynk) expected_count: u16,
+    pub(in crate::host::rynk) last_activity_ms: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CachedCommit {
     id: u32,
+    state: LightingState,
+}
+
+/// Overlay replacement transaction state and its single staging buffer, shared
+/// directly with the mailbox adapter so sessions carry no overlay storage and
+/// commits never copy the cell buffer across `.await`.
+pub(in crate::host::rynk) struct LightingTransactionState {
+    next_id: u32,
+    pub(in crate::host::rynk) active: Option<ActiveOverlayTransaction>,
+    in_flight_request: Option<u32>,
     cells: Vec<LightingOverlayCell, RYNK_LIGHTING_TRANSACTION_CAPACITY>,
+    cached_commit: Option<CachedCommit>,
+    expired_id: Option<u32>,
+}
+
+impl LightingTransactionState {
+    pub(in crate::host::rynk) const fn new() -> Self {
+        Self {
+            next_id: 1,
+            active: None,
+            in_flight_request: None,
+            cells: Vec::new(),
+            cached_commit: None,
+            expired_id: None,
+        }
+    }
+
+    pub(in crate::host::rynk) fn expire(&mut self, now_ms: u64) {
+        if self.active.as_ref().is_some_and(|transaction| {
+            now_ms.saturating_sub(transaction.last_activity_ms) >= OVERLAY_TRANSACTION_TIMEOUT_MS
+        }) {
+            self.expired_id = self.active.as_ref().map(|transaction| transaction.id);
+            self.active = None;
+            if self.in_flight_request.is_none() {
+                self.cells.clear();
+            }
+        }
+    }
+
+    pub(in crate::host::rynk) fn transaction_error(&self, id: u32) -> LightingError {
+        if self.expired_id == Some(id) {
+            LightingError::TransactionExpired
+        } else {
+            LightingError::InvalidTransaction
+        }
+    }
 }
 
 pub(in crate::host::rynk) struct MailboxRequest {
@@ -569,44 +652,265 @@ impl RynkLightingMailbox {
             response: Signal::new(),
             caller: Mutex::new(()),
             next_id: BlockingMutex::new(Cell::new(0)),
-            replacement: BlockingMutex::new(RefCell::new(None)),
+            overlay: BlockingMutex::new(RefCell::new(LightingTransactionState::new())),
             replacement_ready: Signal::new(),
             replacement_available: Signal::new(),
         }
     }
 
-    async fn request(&self, command: RynkLightingCommand) -> LightingResult<RynkLightingReadback> {
-        let _caller = self.caller.lock().await;
-        let id = self.allocate_id();
-        self.send_and_wait(id, command).await
+    /// Send `command` to the adapter and wait for its reply.
+    /// Not an `async fn`, and no `Channel::send` future: either would hold a
+    /// duplicate copy of `RynkLightingCommand` in the state machine.
+    #[allow(clippy::manual_async_fn)]
+    fn request(&self, mut command: RynkLightingCommand) -> impl Future<Output = LightingResult<RynkLightingReadback>> {
+        async move {
+            let _caller = self.caller.lock().await;
+            let id = self.allocate_id();
+            loop {
+                core::future::poll_fn(|cx| self.requests.poll_ready_to_send(cx)).await;
+                match self.requests.try_send(MailboxRequest { id, command }) {
+                    Ok(()) => break,
+                    Err(TrySendError::Full(rejected)) => command = rejected.command,
+                }
+            }
+            self.wait_for_reply(id).await
+        }
     }
 
-    async fn request_replace(
+    fn begin_overlay(
         &self,
         expected_revision: u32,
-        cells: &Vec<LightingOverlayCell, RYNK_LIGHTING_TRANSACTION_CAPACITY>,
-    ) -> LightingResult<RynkLightingReadback> {
+        cell_count: u16,
+        capacity: u16,
+        now_ms: u64,
+    ) -> LightingOverlayTransactionResult {
+        let capacity = capacity.min(RYNK_LIGHTING_TRANSACTION_CAPACITY as u16);
+        if cell_count > capacity {
+            return Err(LightingError::OverlayFull { capacity });
+        }
+        self.overlay.lock(|overlay| {
+            let mut overlay = overlay.borrow_mut();
+            if overlay.in_flight_request.is_some() {
+                return Err(LightingError::TransactionBusy);
+            }
+            overlay.expire(now_ms);
+            if overlay.active.is_some() {
+                return Err(LightingError::TransactionBusy);
+            }
+            let id = overlay.next_id;
+            overlay.next_id = overlay.next_id.wrapping_add(1).max(1);
+            overlay.expired_id = None;
+            overlay.cells.clear();
+            overlay.active = Some(ActiveOverlayTransaction {
+                id,
+                expected_revision,
+                expected_count: cell_count,
+                last_activity_ms: now_ms,
+            });
+            Ok(LightingOverlayTransaction { id, cell_count })
+        })
+    }
+
+    fn put_overlay_chunk(
+        &self,
+        transaction_id: u32,
+        offset: u16,
+        cells: &[LightingOverlayCell],
+        now_ms: u64,
+    ) -> LightingUnitResult {
+        for cell in cells {
+            cell.validate()?;
+        }
+        self.overlay.lock(|overlay| {
+            let mut overlay = overlay.borrow_mut();
+            if overlay.in_flight_request.is_some() {
+                return Err(LightingError::TransactionBusy);
+            }
+            overlay.expire(now_ms);
+            let error = overlay.transaction_error(transaction_id);
+            let Some(expected_count) = overlay
+                .active
+                .as_ref()
+                .filter(|transaction| transaction.id == transaction_id)
+                .map(|transaction| transaction.expected_count)
+            else {
+                return Err(error);
+            };
+            if offset as usize != overlay.cells.len() || overlay.cells.len() + cells.len() > expected_count as usize {
+                return Err(LightingError::InvalidRequest);
+            }
+            overlay
+                .cells
+                .extend_from_slice(cells)
+                .map_err(|_| LightingError::OverlayFull {
+                    capacity: RYNK_LIGHTING_TRANSACTION_CAPACITY as u16,
+                })?;
+            if let Some(transaction) = overlay.active.as_mut() {
+                transaction.last_activity_ms = now_ms;
+            }
+            Ok(())
+        })
+    }
+
+    async fn commit_overlay(&self, transaction_id: u32, now_ms: u64) -> LightingResult<LightingState> {
+        if let Some(early) = self.overlay.lock(|overlay| {
+            let mut overlay = overlay.borrow_mut();
+            if overlay.in_flight_request.is_none() {
+                overlay.expire(now_ms);
+            }
+            if let Some(cached) = overlay.cached_commit.filter(|cached| cached.id == transaction_id) {
+                return Some(Ok(cached.state));
+            }
+            let error = overlay.transaction_error(transaction_id);
+            let Some(transaction) = overlay
+                .active
+                .as_ref()
+                .filter(|transaction| transaction.id == transaction_id)
+            else {
+                return Some(Err(error));
+            };
+            if overlay.cells.len() != transaction.expected_count as usize {
+                return Some(Err(LightingError::TransactionIncomplete {
+                    expected: transaction.expected_count,
+                    received: overlay.cells.len() as u16,
+                }));
+            }
+            None
+        }) {
+            return early;
+        }
+
         let _caller = self.caller.lock().await;
-        while self.replacement.lock(|replacement| replacement.borrow().is_some()) {
+        while self
+            .overlay
+            .lock(|overlay| overlay.borrow().in_flight_request.is_some())
+        {
             self.replacement_available.wait().await;
         }
 
         let id = self.allocate_id();
-        // Enqueue first. After this await, staging and its ready signal are
-        // synchronous, so cancellation cannot leave an orphaned stage without
-        // a matching command. The adapter may receive the token first and wait.
+        loop {
+            core::future::poll_fn(|cx| self.requests.poll_ready_to_send(cx)).await;
+            let ready = self.overlay.lock(|overlay| {
+                let mut overlay = overlay.borrow_mut();
+                overlay.expire(now_ms);
+                if let Some(cached) = overlay.cached_commit.filter(|cached| cached.id == transaction_id) {
+                    return Err(Ok(cached.state));
+                }
+                let error = overlay.transaction_error(transaction_id);
+                let Some(transaction) = overlay
+                    .active
+                    .as_ref()
+                    .filter(|transaction| transaction.id == transaction_id)
+                else {
+                    return Err(Err(error));
+                };
+                if overlay.cells.len() != transaction.expected_count as usize {
+                    return Err(Err(LightingError::TransactionIncomplete {
+                        expected: transaction.expected_count,
+                        received: overlay.cells.len() as u16,
+                    }));
+                }
+                let expected_revision = transaction.expected_revision;
+                // Enqueue and publish `in_flight_request` together so cancellation
+                // can never leave an orphaned stage without a matching command.
+                match self.requests.try_send(MailboxRequest {
+                    id,
+                    command: RynkLightingCommand::ReplaceOverlay { expected_revision },
+                }) {
+                    Ok(()) => {
+                        debug_assert!(
+                            overlay.in_flight_request.is_none(),
+                            "replacement slot was checked before enqueue"
+                        );
+                        overlay.in_flight_request = Some(id);
+                        Ok(true)
+                    }
+                    Err(_) => Ok(false),
+                }
+            });
+            match ready {
+                Ok(true) => break,
+                Ok(false) => continue,
+                Err(early) => return early,
+            }
+        }
+        self.replacement_ready.signal(());
+        let result = expect_state(self.wait_for_reply(id).await);
+        if let Ok(state_value) = result {
+            self.overlay.lock(|overlay| {
+                let mut overlay = overlay.borrow_mut();
+                if overlay
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.id == transaction_id)
+                {
+                    overlay.active = None;
+                    if overlay.in_flight_request.is_none() {
+                        overlay.cells.clear();
+                    }
+                    overlay.cached_commit = Some(CachedCommit {
+                        id: transaction_id,
+                        state: state_value,
+                    });
+                    overlay.expired_id = None;
+                }
+            });
+        }
+        result
+    }
+
+    fn abort_overlay(&self, transaction_id: u32, now_ms: u64) -> LightingUnitResult {
+        self.overlay.lock(|overlay| {
+            let mut overlay = overlay.borrow_mut();
+            if overlay.in_flight_request.is_none() {
+                overlay.expire(now_ms);
+            }
+            if overlay
+                .active
+                .as_ref()
+                .is_some_and(|active| active.id == transaction_id)
+            {
+                overlay.active = None;
+                if overlay.in_flight_request.is_none() {
+                    overlay.cells.clear();
+                }
+                return Ok(());
+            }
+            Err(overlay.transaction_error(transaction_id))
+        })
+    }
+
+    #[cfg(test)]
+    async fn request_replace(
+        &self,
+        expected_revision: u32,
+        cells: &[LightingOverlayCell],
+    ) -> LightingResult<RynkLightingReadback> {
+        let _caller = self.caller.lock().await;
+        while self
+            .overlay
+            .lock(|overlay| overlay.borrow().in_flight_request.is_some())
+        {
+            self.replacement_available.wait().await;
+        }
+
+        let id = self.allocate_id();
         self.requests
             .send(MailboxRequest {
                 id,
                 command: RynkLightingCommand::ReplaceOverlay { expected_revision },
             })
             .await;
-        self.replacement.lock(|replacement| {
-            let previous = replacement.borrow_mut().replace(StagedReplacement {
-                id,
-                cells: cells.clone(),
-            });
-            debug_assert!(previous.is_none(), "replacement slot was checked before enqueue");
+        self.overlay.lock(|overlay| {
+            let mut overlay = overlay.borrow_mut();
+            debug_assert!(
+                overlay.in_flight_request.is_none(),
+                "replacement slot was checked before enqueue"
+            );
+            overlay.cells.clear();
+            overlay.cells.extend_from_slice(cells).expect("replacement fits capacity");
+            overlay.in_flight_request = Some(id);
         });
         self.replacement_ready.signal(());
         self.wait_for_reply(id).await
@@ -618,11 +922,6 @@ impl RynkLightingMailbox {
             next.set(id.wrapping_add(1));
             id
         })
-    }
-
-    async fn send_and_wait(&self, id: u32, command: RynkLightingCommand) -> LightingResult<RynkLightingReadback> {
-        self.requests.send(MailboxRequest { id, command }).await;
-        self.wait_for_reply(id).await
     }
 
     async fn wait_for_reply(&self, id: u32) -> LightingResult<RynkLightingReadback> {
@@ -642,22 +941,29 @@ impl RynkLightingMailbox {
         self.response.signal(Vec::from_array([MailboxResponse { id, result }]));
     }
 
-    pub(in crate::host::rynk) async fn take_replacement(
+    pub(in crate::host::rynk) async fn with_replacement<R>(
         &self,
         id: u32,
-    ) -> Vec<LightingOverlayCell, RYNK_LIGHTING_TRANSACTION_CAPACITY> {
+        f: impl FnOnce(&[LightingOverlayCell]) -> R,
+    ) -> R {
+        let mut f = Some(f);
         loop {
-            let staged = self.replacement.lock(|replacement| {
-                let mut replacement = replacement.borrow_mut();
-                if replacement.as_ref().is_some_and(|staged| staged.id == id) {
-                    replacement.take()
+            let result = self.overlay.lock(|overlay| {
+                let mut overlay = overlay.borrow_mut();
+                if overlay.in_flight_request == Some(id) {
+                    let out = f.take().expect("callback runs once")(overlay.cells.as_slice());
+                    overlay.in_flight_request = None;
+                    if overlay.active.is_none() {
+                        overlay.cells.clear();
+                    }
+                    Some(out)
                 } else {
                     None
                 }
             });
-            if let Some(staged) = staged {
+            if let Some(out) = result {
                 self.replacement_available.signal(());
-                return staged.cells;
+                return out;
             }
             self.replacement_ready.wait().await;
         }
@@ -822,10 +1128,11 @@ pub struct StandardRynkLightingAdapter<
     const OVERLAY_CAPACITY: usize,
     const CORE_COMMAND_CAPACITY: usize,
     const SCENE_CAP: usize = 0,
+    const RULE_CAP: usize = 0,
 > {
     protocol: &'a RynkLightingMailbox,
     core: &'a LightingMailbox<
-        StandardCommand<OVERLAY_CAPACITY, SCENE_CAP>,
+        StandardCommand<OVERLAY_CAPACITY, SCENE_CAP, RULE_CAP>,
         StandardReply,
         StandardError,
         CORE_COMMAND_CAPACITY,
@@ -833,13 +1140,18 @@ pub struct StandardRynkLightingAdapter<
     topology: LightingTopology<'a>,
 }
 
-impl<'a, const OVERLAY_CAPACITY: usize, const CORE_COMMAND_CAPACITY: usize, const SCENE_CAP: usize>
-    StandardRynkLightingAdapter<'a, OVERLAY_CAPACITY, CORE_COMMAND_CAPACITY, SCENE_CAP>
+impl<
+    'a,
+    const OVERLAY_CAPACITY: usize,
+    const CORE_COMMAND_CAPACITY: usize,
+    const SCENE_CAP: usize,
+    const RULE_CAP: usize,
+> StandardRynkLightingAdapter<'a, OVERLAY_CAPACITY, CORE_COMMAND_CAPACITY, SCENE_CAP, RULE_CAP>
 {
     pub const fn new(
         protocol: &'a RynkLightingMailbox,
         core: &'a LightingMailbox<
-            StandardCommand<OVERLAY_CAPACITY, SCENE_CAP>,
+            StandardCommand<OVERLAY_CAPACITY, SCENE_CAP, RULE_CAP>,
             StandardReply,
             StandardError,
             CORE_COMMAND_CAPACITY,
@@ -857,28 +1169,28 @@ impl<'a, const OVERLAY_CAPACITY: usize, const CORE_COMMAND_CAPACITY: usize, cons
     /// deterministic tests; [`Runnable`] simply repeats it forever.
     pub async fn process_next(&mut self) {
         let request = self.protocol.receive().await;
-        let result = self.dispatch(request.id, request.command).await;
+        let result = crate::poll_separately(core::pin::pin!(self.dispatch(request.id, request.command))).await;
         self.protocol.reply(request.id, result);
     }
 
-    async fn request_core(
+    fn request_core(
         &self,
-        command: StandardCommand<OVERLAY_CAPACITY, SCENE_CAP>,
-    ) -> LightingResult<StandardReply> {
-        self.core
-            .request(command)
-            .await
-            .map_err(|error| map_standard_error(error, OVERLAY_CAPACITY))
+        command: StandardCommand<OVERLAY_CAPACITY, SCENE_CAP, RULE_CAP>,
+    ) -> impl Future<Output = LightingResult<StandardReply>> {
+        futures::FutureExt::map(self.core.request(command), |result| {
+            result.map_err(|error| map_standard_error(error, OVERLAY_CAPACITY))
+        })
     }
 
-    async fn request_core_state(
+    fn request_core_state(
         &self,
-        command: StandardCommand<OVERLAY_CAPACITY, SCENE_CAP>,
-    ) -> LightingResult<StandardState> {
-        match self.request_core(command).await? {
-            StandardReply::State(state) => Ok(state),
-            _ => Err(LightingError::InvalidRequest),
-        }
+        command: StandardCommand<OVERLAY_CAPACITY, SCENE_CAP, RULE_CAP>,
+    ) -> impl Future<Output = LightingResult<StandardState>> {
+        futures::FutureExt::map(self.core.request(command), |result| match result {
+            Ok(StandardReply::State(state)) => Ok(state),
+            Ok(_) => Err(LightingError::InvalidRequest),
+            Err(error) => Err(map_standard_error(error, OVERLAY_CAPACITY)),
+        })
     }
 
     /// Extension readback shared by discovery and name paging. `None`
@@ -895,7 +1207,7 @@ impl<'a, const OVERLAY_CAPACITY: usize, const CORE_COMMAND_CAPACITY: usize, cons
     /// source of truth instead of mirroring its insertion algorithm here.
     async fn scene_mutation(
         &self,
-        command: StandardCommand<OVERLAY_CAPACITY, SCENE_CAP>,
+        command: StandardCommand<OVERLAY_CAPACITY, SCENE_CAP, RULE_CAP>,
     ) -> LightingResult<StandardState> {
         let state = self.request_core_state(command).await?;
         self.persist_scenes(&state).await;
@@ -907,7 +1219,7 @@ impl<'a, const OVERLAY_CAPACITY: usize, const CORE_COMMAND_CAPACITY: usize, cons
     /// cycle instead of the compiled-in default.
     async fn extension_mutation(
         &self,
-        command: StandardCommand<OVERLAY_CAPACITY, SCENE_CAP>,
+        command: StandardCommand<OVERLAY_CAPACITY, SCENE_CAP, RULE_CAP>,
     ) -> LightingResult<StandardState> {
         let state = self.request_core_state(command).await?;
         self.persist_extension().await;
@@ -1025,7 +1337,7 @@ impl<'a, const OVERLAY_CAPACITY: usize, const CORE_COMMAND_CAPACITY: usize, cons
 
     async fn runtime_conditional_scene_mutation(
         &self,
-        command: StandardCommand<OVERLAY_CAPACITY, SCENE_CAP>,
+        command: StandardCommand<OVERLAY_CAPACITY, SCENE_CAP, RULE_CAP>,
     ) -> LightingResult<StandardState> {
         let state = self.request_core_state(command).await?;
         self.persist_runtime_conditional_scenes(&state).await;
@@ -1040,29 +1352,33 @@ impl<'a, const OVERLAY_CAPACITY: usize, const CORE_COMMAND_CAPACITY: usize, cons
         let mut offset: u16 = 0;
         let mut shard: u8 = 0;
         while offset < total {
-            let Ok(StandardReply::ScenesPage(page)) = self.request_core(StandardCommand::ReadScenes { offset }).await
-            else {
-                return;
-            };
-            let cells = page.cells.as_slice();
-            if cells.is_empty() {
-                break;
-            }
-            let mut wire_cells: Vec<LightingSceneCell, LIGHTING_SCENE_CHUNK_SIZE> = Vec::new();
-            for cell in cells {
-                let Some(wire) = self.scene_cell_to_wire(*cell) else {
+            let (wire_cells, count, page_total) = {
+                let Ok(StandardReply::ScenesPage(page)) =
+                    self.request_core(StandardCommand::ReadScenes { offset }).await
+                else {
                     return;
                 };
-                let _ = wire_cells.push(wire);
-            }
+                let cells = page.cells.as_slice();
+                if cells.is_empty() {
+                    break;
+                }
+                let mut wire_cells: Vec<LightingSceneCell, LIGHTING_SCENE_CHUNK_SIZE> = Vec::new();
+                for cell in cells {
+                    let Some(wire) = self.scene_cell_to_wire(*cell) else {
+                        return;
+                    };
+                    let _ = wire_cells.push(wire);
+                }
+                (wire_cells, cells.len() as u16, page.total)
+            };
             send_unchecked(FlashOperationMessage::LightingSceneShard {
                 index: shard,
                 cells: wire_cells,
             })
             .await;
-            offset += cells.len() as u16;
+            offset += count;
             shard = shard.saturating_add(1);
-            total = page.total;
+            total = page_total;
         }
         send_unchecked(FlashOperationMessage::LightingSceneCommit {
             len: offset,
@@ -1083,38 +1399,53 @@ impl<'a, const OVERLAY_CAPACITY: usize, const CORE_COMMAND_CAPACITY: usize, cons
         let mut shard: u8 = 0;
         let mut rules = Vec::<u8, LIGHTING_RULE_SHARD_BYTES>::new();
         while offset < total {
-            let Ok(StandardReply::RuntimeConditionalScenesPage(page)) = self
-                .request_core(StandardCommand::ReadRuntimeConditionalScenes { offset })
-                .await
-            else {
-                return;
+            let mut flush = false;
+            let empty = {
+                let Ok(StandardReply::RuntimeConditionalScenesPage(page)) = self
+                    .request_core(StandardCommand::ReadRuntimeConditionalScenes { offset })
+                    .await
+                else {
+                    return;
+                };
+                let cells = page.cells.as_slice();
+                if cells.is_empty() {
+                    true
+                } else {
+                    for cell in cells {
+                        let Some(rule) = self.runtime_conditional_scene_cell_to_rule(*cell) else {
+                            return;
+                        };
+                        let mut scratch = [0; LightingRule::POSTCARD_MAX_SIZE];
+                        let Ok(encoded) = postcard::to_slice(&rule, &mut scratch) else {
+                            return;
+                        };
+                        if rules.len() + encoded.len() > rules.capacity() {
+                            if rules.is_empty() {
+                                return;
+                            }
+                            flush = true;
+                            break;
+                        }
+                        if rules.extend_from_slice(encoded).is_err() {
+                            return;
+                        }
+                        offset += 1;
+                    }
+                    total = page.total;
+                    false
+                }
             };
-            let cells = page.cells.as_slice();
-            if cells.is_empty() {
+            if empty {
                 break;
             }
-            for cell in cells {
-                let Some(rule) = self.runtime_conditional_scene_cell_to_rule(*cell) else {
-                    return;
-                };
-                let mut scratch = [0; LightingRule::POSTCARD_MAX_SIZE];
-                let Ok(encoded) = postcard::to_slice(&rule, &mut scratch) else {
-                    return;
-                };
-                if rules.len() + encoded.len() > rules.capacity() {
-                    send_unchecked(FlashOperationMessage::LightingRuleShard {
-                        index: shard,
-                        rules: core::mem::take(&mut rules),
-                    })
-                    .await;
-                    shard = shard.saturating_add(1);
-                }
-                if rules.extend_from_slice(encoded).is_err() {
-                    return;
-                }
-                offset += 1;
+            if flush {
+                send_unchecked(FlashOperationMessage::LightingRuleShard {
+                    index: shard,
+                    rules: core::mem::take(&mut rules),
+                })
+                .await;
+                shard = shard.saturating_add(1);
             }
-            total = page.total;
         }
         if !rules.is_empty() {
             send_unchecked(FlashOperationMessage::LightingRuleShard { index: shard, rules }).await;
@@ -1775,17 +2106,22 @@ impl<'a, const OVERLAY_CAPACITY: usize, const CORE_COMMAND_CAPACITY: usize, cons
                 StandardCommand::ClearOverlayIfRevision { expected_revision }
             }
             RynkLightingCommand::ReplaceOverlay { expected_revision } => {
-                let cells = self.protocol.take_replacement(request_id).await;
-                let mut batch = OverlayBatch::new();
-                for cell in cells {
-                    let cell = self.overlay_cell(cell)?;
-                    if batch.as_slice().iter().any(|existing| existing.slot == cell.slot) {
-                        return Err(LightingError::InvalidRequest);
-                    }
-                    batch
-                        .push(cell)
-                        .map_err(|error| map_overlay_error(error, OVERLAY_CAPACITY))?;
-                }
+                let batch = self
+                    .protocol
+                    .with_replacement(request_id, |cells| {
+                        let mut batch = OverlayBatch::new();
+                        for &cell in cells {
+                            let cell = self.overlay_cell(cell)?;
+                            if batch.as_slice().iter().any(|existing| existing.slot == cell.slot) {
+                                return Err(LightingError::InvalidRequest);
+                            }
+                            batch
+                                .push(cell)
+                                .map_err(|error| map_overlay_error(error, OVERLAY_CAPACITY))?;
+                        }
+                        Ok(batch)
+                    })
+                    .await?;
                 StandardCommand::ReplaceOverlayIfRevision {
                     expected_revision,
                     batch,
@@ -1799,6 +2135,7 @@ impl<'a, const OVERLAY_CAPACITY: usize, const CORE_COMMAND_CAPACITY: usize, cons
             .map(RynkLightingReadback::State)
     }
 
+    #[inline(never)]
     fn overlay_cell(&self, cell: LightingOverlayCell) -> LightingResult<OverlayCell> {
         cell.validate()?;
         let slot = self
@@ -1821,6 +2158,7 @@ impl<'a, const OVERLAY_CAPACITY: usize, const CORE_COMMAND_CAPACITY: usize, cons
         })
     }
 
+    #[inline(never)]
     fn scene_cell_from_wire(&self, cell: LightingSceneCell) -> LightingResult<SceneTableCell> {
         cell.validate()?;
         let slot = self
@@ -1858,6 +2196,7 @@ impl<'a, const OVERLAY_CAPACITY: usize, const CORE_COMMAND_CAPACITY: usize, cons
     }
 
     #[cfg(feature = "lighting_legacy_conditional_scenes")]
+    #[inline(never)]
     fn runtime_conditional_scene_cell_from_extended_wire(
         &self,
         cell: WireAdvancedConditionalSceneCell,
@@ -1899,6 +2238,7 @@ impl<'a, const OVERLAY_CAPACITY: usize, const CORE_COMMAND_CAPACITY: usize, cons
     }
 
     #[cfg(feature = "lighting_legacy_conditional_scenes")]
+    #[inline(never)]
     fn runtime_conditional_scene_cell_to_extended_wire(
         &self,
         cell: RuntimeConditionalSceneCell,
@@ -1934,6 +2274,7 @@ impl<'a, const OVERLAY_CAPACITY: usize, const CORE_COMMAND_CAPACITY: usize, cons
         })
     }
 
+    #[inline(never)]
     fn runtime_conditional_scene_cell_from_rule(
         topology: LightingTopology<'_>,
         rule: LightingRule,
@@ -2044,6 +2385,7 @@ impl<'a, const OVERLAY_CAPACITY: usize, const CORE_COMMAND_CAPACITY: usize, cons
         })
     }
 
+    #[inline(never)]
     fn runtime_conditional_scene_cell_to_rule(&self, cell: RuntimeConditionalSceneCell) -> Option<LightingRule> {
         use rmk_types::protocol::rynk::*;
 
@@ -2167,6 +2509,7 @@ where
     Ok(value)
 }
 
+#[inline(never)]
 fn push_predicate<T>(
     predicates: &mut Vec<
         rmk_types::protocol::rynk::LightingPredicate,
@@ -2190,8 +2533,15 @@ where
 /// before the engine begins serving commands. Cells whose stable LED id no
 /// longer resolves against the current topology are skipped rather than
 /// failing the boot.
-pub fn install_lighting_scenes<Extension, Status, const N: usize, const OVERLAY_CAP: usize, const SCENE_CAP: usize>(
-    engine: &mut StandardLightingEngine<'_, Extension, Status, N, OVERLAY_CAP, SCENE_CAP>,
+pub fn install_lighting_scenes<
+    Extension,
+    Status,
+    const N: usize,
+    const OVERLAY_CAP: usize,
+    const SCENE_CAP: usize,
+    const RULE_CAP: usize,
+>(
+    engine: &mut StandardLightingEngine<'_, Extension, Status, N, OVERLAY_CAP, SCENE_CAP, RULE_CAP>,
     topology: &LightingTopology<'_>,
     cells: &[LightingSceneCell],
     policy: Option<LightingLayerPolicy>,
@@ -2222,8 +2572,9 @@ pub fn install_lighting_runtime_conditional_scenes<
     const N: usize,
     const OVERLAY_CAP: usize,
     const SCENE_CAP: usize,
+    const RULE_CAP: usize,
 >(
-    engine: &mut StandardLightingEngine<'_, Extension, Status, N, OVERLAY_CAP, SCENE_CAP>,
+    engine: &mut StandardLightingEngine<'_, Extension, Status, N, OVERLAY_CAP, SCENE_CAP, RULE_CAP>,
     topology: &LightingTopology<'_>,
     cells: &[WireAdvancedConditionalSceneCell],
 ) {
@@ -2258,8 +2609,15 @@ pub fn install_lighting_runtime_conditional_scenes<
 
 /// Install one persisted self-describing rule. Invalid rules and LED ids that
 /// no longer exist in the compiled topology are ignored at boot.
-pub fn install_lighting_rule<Extension, Status, const N: usize, const OVERLAY_CAP: usize, const SCENE_CAP: usize>(
-    engine: &mut StandardLightingEngine<'_, Extension, Status, N, OVERLAY_CAP, SCENE_CAP>,
+pub fn install_lighting_rule<
+    Extension,
+    Status,
+    const N: usize,
+    const OVERLAY_CAP: usize,
+    const SCENE_CAP: usize,
+    const RULE_CAP: usize,
+>(
+    engine: &mut StandardLightingEngine<'_, Extension, Status, N, OVERLAY_CAP, SCENE_CAP, RULE_CAP>,
     topology: LightingTopology<'_>,
     rule: LightingRule,
 ) {
@@ -2268,8 +2626,8 @@ pub fn install_lighting_rule<Extension, Status, const N: usize, const OVERLAY_CA
     }
 }
 
-impl<const OVERLAY_CAPACITY: usize, const CORE_COMMAND_CAPACITY: usize, const SCENE_CAP: usize> Runnable
-    for StandardRynkLightingAdapter<'_, OVERLAY_CAPACITY, CORE_COMMAND_CAPACITY, SCENE_CAP>
+impl<const OVERLAY_CAPACITY: usize, const CORE_COMMAND_CAPACITY: usize, const SCENE_CAP: usize, const RULE_CAP: usize>
+    Runnable for StandardRynkLightingAdapter<'_, OVERLAY_CAPACITY, CORE_COMMAND_CAPACITY, SCENE_CAP, RULE_CAP>
 {
     #[cfg(not(feature = "storage"))]
     async fn run(&mut self) -> ! {
@@ -2304,7 +2662,8 @@ impl<const OVERLAY_CAPACITY: usize, const CORE_COMMAND_CAPACITY: usize, const SC
             .await
             {
                 Either3::First(request) => {
-                    let result = self.dispatch(request.id, request.command).await;
+                    let result =
+                        crate::poll_separately(core::pin::pin!(self.dispatch(request.id, request.command))).await;
                     self.protocol.reply(request.id, result);
                 }
                 Either3::Second(()) => persist_at = Some(Instant::now() + KEY_LIGHTING_PERSIST_DELAY),
@@ -2679,24 +3038,22 @@ mod tests {
     #[test]
     fn cancelled_replacement_cannot_be_overwritten_by_the_next_caller() {
         let mailbox = RynkLightingMailbox::new();
-        let mut first = Vec::new();
-        first.push(cell(10)).unwrap();
-
-        let cancelled = block_on(select(mailbox.request_replace(0, &first), async {
+        let cancelled = block_on(select(mailbox.request_replace(0, &[cell(10)]), async {
             yield_now().await;
         }));
         assert!(matches!(cancelled, Either::Second(())));
 
-        let mut second = Vec::new();
-        second.push(cell(20)).unwrap();
-        let (reply, ()) = block_on(join(mailbox.request_replace(1, &second), async {
+        let (reply, ()) = block_on(join(mailbox.request_replace(1, &[cell(20)]), async {
             let abandoned = mailbox.receive().await;
             assert!(matches!(
                 abandoned.command,
                 RynkLightingCommand::ReplaceOverlay { expected_revision: 0 }
             ));
-            let abandoned_cells = mailbox.take_replacement(abandoned.id).await;
-            assert_eq!(abandoned_cells.as_slice(), &[cell(10)]);
+            mailbox
+                .with_replacement(abandoned.id, |cells| {
+                    assert_eq!(cells, &[cell(10)]);
+                })
+                .await;
             mailbox.reply(abandoned.id, Ok(RynkLightingReadback::State(state(1))));
 
             let current = mailbox.receive().await;
@@ -2704,8 +3061,11 @@ mod tests {
                 current.command,
                 RynkLightingCommand::ReplaceOverlay { expected_revision: 1 }
             ));
-            let current_cells = mailbox.take_replacement(current.id).await;
-            assert_eq!(current_cells.as_slice(), &[cell(20)]);
+            mailbox
+                .with_replacement(current.id, |cells| {
+                    assert_eq!(cells, &[cell(20)]);
+                })
+                .await;
             mailbox.reply(current.id, Ok(RynkLightingReadback::State(state(2))));
         }));
         assert_eq!(reply, Ok(RynkLightingReadback::State(state(2))));
@@ -2857,11 +3217,10 @@ mod tests {
         let protocol = RynkLightingMailbox::new();
         let core = LightingMailbox::<StandardCommand<2>, StandardReply, StandardError, 1>::new();
         let mut adapter = StandardRynkLightingAdapter::new(&protocol, &core, topology());
-        let mut cells = Vec::new();
-        cells.push(cell(10)).unwrap();
-        cells.push(cell(10)).unwrap();
-
-        let (reply, ()) = block_on(join(protocol.request_replace(0, &cells), adapter.process_next()));
+        let (reply, ()) = block_on(join(
+            protocol.request_replace(0, &[cell(10), cell(10)]),
+            adapter.process_next(),
+        ));
         assert_eq!(reply, Err(LightingError::InvalidRequest));
     }
 

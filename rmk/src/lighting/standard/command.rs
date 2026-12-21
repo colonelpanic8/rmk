@@ -1,5 +1,6 @@
 use core::cell::RefCell;
 use core::fmt;
+use core::mem::MaybeUninit;
 
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 
@@ -14,22 +15,64 @@ use crate::lighting::context::LightingContext;
 use crate::lighting::source::{LayerPolicy, OutputMode, OverlayError};
 use crate::lighting::topology::LedSlot;
 
-/// One in-progress, chunk-staged atomic scene replacement.
+/// The engine's one chunk-staged atomic scene replacement.
 ///
 /// The overlay replacement stages host-side because a whole overlay batch
 /// fits one mailbox command. A scene table is an order of magnitude larger,
 /// so its transaction stages inside the engine via bounded chunks instead of
 /// forcing kilobyte-sized command payloads through every mailbox.
+///
+/// The staging table is permanent engine storage that a transaction reopens
+/// and commits by swapping with the live table. Building it as a value per
+/// transaction put a whole table on the stack each time one began or
+/// committed, and that temporary was what overflowed the stack once the
+/// tables grew.
 pub(super) struct SceneReplace<const CAP: usize> {
+    pub(super) open: bool,
     pub(super) id: u32,
     pub(super) expected_revision: u32,
     pub(super) expected_count: u16,
-    pub(super) cells: [SceneTableCell; CAP],
-    pub(super) len: usize,
+    pub(super) table: SceneTable<CAP>,
     pub(super) last_activity_ms: u64,
 }
 
+impl<const CAP: usize> SceneReplace<CAP> {
+    pub(super) const fn new() -> Self {
+        Self {
+            open: false,
+            id: 0,
+            expected_revision: 0,
+            expected_count: 0,
+            table: SceneTable::new(),
+            last_activity_ms: 0,
+        }
+    }
+
+    pub(super) unsafe fn init_empty_in_place(dst: *mut Self) {
+        let _exhaustive = |this: &Self| {
+            let Self {
+                open: _,
+                id: _,
+                expected_revision: _,
+                expected_count: _,
+                table: _,
+                last_activity_ms: _,
+            } = this;
+        };
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).open).write(false);
+            core::ptr::addr_of_mut!((*dst).id).write(0);
+            core::ptr::addr_of_mut!((*dst).expected_revision).write(0);
+            core::ptr::addr_of_mut!((*dst).expected_count).write(0);
+            SceneTable::init_empty_in_place(core::ptr::addr_of_mut!((*dst).table));
+            core::ptr::addr_of_mut!((*dst).last_activity_ms).write(0);
+        }
+    }
+}
+
+/// [`SceneReplace`] for the runtime conditional rules.
 pub(super) struct RuntimeConditionalSceneReplace<const CAP: usize> {
+    pub(super) open: bool,
     pub(super) id: u32,
     pub(super) expected_revision: u32,
     pub(super) expected_count: u16,
@@ -37,11 +80,45 @@ pub(super) struct RuntimeConditionalSceneReplace<const CAP: usize> {
     pub(super) last_activity_ms: u64,
 }
 
+impl<const CAP: usize> RuntimeConditionalSceneReplace<CAP> {
+    pub(super) const fn new() -> Self {
+        Self {
+            open: false,
+            id: 0,
+            expected_revision: 0,
+            expected_count: 0,
+            table: RuntimeConditionalSceneTable::new(),
+            last_activity_ms: 0,
+        }
+    }
+
+    pub(super) unsafe fn init_empty_in_place(dst: *mut Self) {
+        let _exhaustive = |this: &Self| {
+            let Self {
+                open: _,
+                id: _,
+                expected_revision: _,
+                expected_count: _,
+                table: _,
+                last_activity_ms: _,
+            } = this;
+        };
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).open).write(false);
+            core::ptr::addr_of_mut!((*dst).id).write(0);
+            core::ptr::addr_of_mut!((*dst).expected_revision).write(0);
+            core::ptr::addr_of_mut!((*dst).expected_count).write(0);
+            RuntimeConditionalSceneTable::init_empty_in_place(core::ptr::addr_of_mut!((*dst).table));
+            core::ptr::addr_of_mut!((*dst).last_activity_ms).write(0);
+        }
+    }
+}
+
 // The chunk-carrying variants are the payload of a bounded no_std channel;
 // there is no allocator to box them behind.
 #[allow(clippy::large_enum_variant)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum StandardCommand<const OVERLAY_CAP: usize, const SCENE_CAP: usize = 0> {
+pub enum StandardCommand<const OVERLAY_CAP: usize, const SCENE_CAP: usize = 0, const RULE_CAP: usize = 0> {
     SetOutputEnabled(bool),
     SetOutputModeIfRevision {
         expected_revision: u32,
@@ -81,10 +158,10 @@ pub enum StandardCommand<const OVERLAY_CAP: usize, const SCENE_CAP: usize = 0> {
     /// Atomically export all state needed by a renderer replica. The larger
     /// snapshot moves through the referenced slot so it does not inflate
     /// every element of the bounded command queue.
-    ExportReplica(&'static StandardReplicaSlot<OVERLAY_CAP, SCENE_CAP>),
+    ExportReplica(&'static StandardReplicaSlot<OVERLAY_CAP, SCENE_CAP, RULE_CAP>),
     /// Atomically install a snapshot previously placed in the referenced
     /// slot. Intended for a renderer replica, not a second authority.
-    ApplyReplica(&'static StandardReplicaSlot<OVERLAY_CAP, SCENE_CAP>),
+    ApplyReplica(&'static StandardReplicaSlot<OVERLAY_CAP, SCENE_CAP, RULE_CAP>),
     ReadState,
     /// Descriptor and current selection of the extension source, if any.
     ReadExtension,
@@ -447,14 +524,14 @@ impl StandardReply {
 /// host-configured per-layer scenes exactly like the authority, and they
 /// never receive the incremental scene mutation commands themselves.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct StandardReplicaState<const OVERLAY_CAP: usize, const SCENE_CAP: usize = 0> {
+pub struct StandardReplicaState<const OVERLAY_CAP: usize, const SCENE_CAP: usize = 0, const RULE_CAP: usize = 0> {
     pub revision: u32,
     pub mutable: StandardMutableState,
     pub output_mode: OutputMode,
     pub wake_layers: u64,
     pub overlay: OverlayBatch<OVERLAY_CAP>,
     pub scenes: SceneTable<SCENE_CAP>,
-    pub runtime_conditional_scenes: RuntimeConditionalSceneTable<SCENE_CAP>,
+    pub runtime_conditional_scenes: RuntimeConditionalSceneTable<RULE_CAP>,
     pub context: LightingContext,
     pub sample_time_ms: u64,
     /// Extension-source selection, carried so split renderer replicas track
@@ -470,10 +547,59 @@ pub struct StandardReplicaState<const OVERLAY_CAP: usize, const SCENE_CAP: usize
     pub extension_overlay_params: Option<ExtensionReplicaParams>,
 }
 
+impl<const OVERLAY_CAP: usize, const SCENE_CAP: usize, const RULE_CAP: usize>
+    StandardReplicaState<OVERLAY_CAP, SCENE_CAP, RULE_CAP>
+{
+    unsafe fn init_empty_in_place(dst: *mut Self) {
+        let _exhaustive = |this: &Self| {
+            let Self {
+                revision: _,
+                mutable: _,
+                output_mode: _,
+                overlay: _,
+                scenes: _,
+                runtime_conditional_scenes: _,
+                context: _,
+                sample_time_ms: _,
+                extension: _,
+                extension_layers: _,
+                extension_params: _,
+                extension_overlay_params: _,
+            } = this;
+        };
+        unsafe {
+            core::ptr::addr_of_mut!((*dst).revision).write(0);
+            core::ptr::addr_of_mut!((*dst).mutable).write(StandardMutableState {
+                output_enabled: true,
+                output_brightness: u8::MAX,
+                background: BackgroundState::default(),
+            });
+            core::ptr::addr_of_mut!((*dst).output_mode).write(OutputMode::AlwaysOn);
+            OverlayBatch::init_empty_in_place(core::ptr::addr_of_mut!((*dst).overlay));
+            SceneTable::init_empty_in_place(core::ptr::addr_of_mut!((*dst).scenes));
+            RuntimeConditionalSceneTable::init_empty_in_place(core::ptr::addr_of_mut!(
+                (*dst).runtime_conditional_scenes
+            ));
+            core::ptr::addr_of_mut!((*dst).context).write(LightingContext::default());
+            core::ptr::addr_of_mut!((*dst).sample_time_ms).write(0);
+            core::ptr::addr_of_mut!((*dst).extension).write(None);
+            core::ptr::addr_of_mut!((*dst).extension_layers).write(None);
+            core::ptr::addr_of_mut!((*dst).extension_params).write(None);
+            core::ptr::addr_of_mut!((*dst).extension_overlay_params).write(None);
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ReplicaSlotError {
     Busy,
     Empty,
+}
+
+struct ReplicaSlotStorage<const OVERLAY_CAP: usize, const SCENE_CAP: usize, const RULE_CAP: usize> {
+    occupied: bool,
+    initialized: bool,
+    state: MaybeUninit<StandardReplicaState<OVERLAY_CAP, SCENE_CAP, RULE_CAP>>,
 }
 
 /// One statically allocated hand-off slot for a replica snapshot.
@@ -481,48 +607,136 @@ pub enum ReplicaSlotError {
 /// The lighting mailbox serializes access. Keeping the large snapshot out of
 /// [`StandardCommand`] prevents command-channel capacity from multiplying its
 /// RAM cost on small MCUs.
-pub struct StandardReplicaSlot<const OVERLAY_CAP: usize, const SCENE_CAP: usize = 0> {
-    // An empty Vec has no payload niche tag, allowing static storage in BSS.
-    value: BlockingMutex<RawMutex, RefCell<heapless::Vec<StandardReplicaState<OVERLAY_CAP, SCENE_CAP>, 1>>>,
+pub struct StandardReplicaSlot<const OVERLAY_CAP: usize, const SCENE_CAP: usize = 0, const RULE_CAP: usize = 0> {
+    // Uninitialized payload storage stays in BSS with no flash initializer.
+    value: BlockingMutex<RawMutex, RefCell<ReplicaSlotStorage<OVERLAY_CAP, SCENE_CAP, RULE_CAP>>>,
 }
 
-impl<const OVERLAY_CAP: usize, const SCENE_CAP: usize> StandardReplicaSlot<OVERLAY_CAP, SCENE_CAP> {
+impl<const OVERLAY_CAP: usize, const SCENE_CAP: usize, const RULE_CAP: usize>
+    StandardReplicaSlot<OVERLAY_CAP, SCENE_CAP, RULE_CAP>
+{
     pub const fn new() -> Self {
         Self {
-            value: BlockingMutex::new(RefCell::new(heapless::Vec::new())),
+            value: BlockingMutex::new(RefCell::new(ReplicaSlotStorage {
+                occupied: false,
+                initialized: false,
+                state: MaybeUninit::uninit(),
+            })),
         }
     }
 
-    pub fn put(&self, state: StandardReplicaState<OVERLAY_CAP, SCENE_CAP>) -> Result<(), ReplicaSlotError> {
-        self.value
-            .lock(|value| value.borrow_mut().push(state).map_err(|_| ReplicaSlotError::Busy))
+    pub fn put(&self, state: StandardReplicaState<OVERLAY_CAP, SCENE_CAP, RULE_CAP>) -> Result<(), ReplicaSlotError> {
+        self.value.lock(|value| {
+            let storage = &mut *value.borrow_mut();
+            if storage.occupied {
+                return Err(ReplicaSlotError::Busy);
+            }
+            storage.state.write(state);
+            storage.initialized = true;
+            storage.occupied = true;
+            Ok(())
+        })
     }
 
-    pub fn take(&self) -> Result<StandardReplicaState<OVERLAY_CAP, SCENE_CAP>, ReplicaSlotError> {
-        self.value
-            .lock(|value| value.borrow_mut().pop().ok_or(ReplicaSlotError::Empty))
+    pub fn take(&self) -> Result<StandardReplicaState<OVERLAY_CAP, SCENE_CAP, RULE_CAP>, ReplicaSlotError> {
+        self.value.lock(|value| {
+            let storage = &mut *value.borrow_mut();
+            if !storage.occupied {
+                return Err(ReplicaSlotError::Empty);
+            }
+            storage.occupied = false;
+            // Safety: `occupied == true` guarantees `storage.state` was initialized,
+            // and `StandardReplicaState` is `Copy`.
+            Ok(unsafe { storage.state.assume_init_read() })
+        })
+    }
+
+    /// Initialize and populate the slot directly in static storage without
+    /// staging a multi-KB `StandardReplicaState` on the stack. Rolls back to
+    /// empty if `f` returns `Err`.
+    pub(crate) fn try_put_with<E: From<ReplicaSlotError>>(
+        &self,
+        f: impl FnOnce(&mut StandardReplicaState<OVERLAY_CAP, SCENE_CAP, RULE_CAP>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.value.lock(|value| {
+            let storage = &mut *value.borrow_mut();
+            if storage.occupied {
+                return Err(ReplicaSlotError::Busy.into());
+            }
+            if !storage.initialized {
+                // Safety: `storage.state` points to writable storage for `StandardReplicaState`.
+                unsafe { StandardReplicaState::init_empty_in_place(storage.state.as_mut_ptr()) };
+                storage.initialized = true;
+            }
+            // Safety: `storage.initialized` is true so `storage.state` is fully initialized.
+            let state = unsafe { storage.state.assume_init_mut() };
+            match f(state) {
+                Ok(()) => {
+                    storage.occupied = true;
+                    Ok(())
+                }
+                Err(error) => {
+                    storage.occupied = false;
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    /// Borrow the stored snapshot directly from static storage and clear the
+    /// slot before returning, matching [`Self::take`] semantics even on `Err`.
+    pub(crate) fn try_take_with<R, E>(
+        &self,
+        f: impl FnOnce(&StandardReplicaState<OVERLAY_CAP, SCENE_CAP, RULE_CAP>) -> Result<R, E>,
+    ) -> Result<Option<R>, E> {
+        struct ClearOnDrop<'a>(&'a mut bool);
+        impl Drop for ClearOnDrop<'_> {
+            fn drop(&mut self) {
+                *self.0 = false;
+            }
+        }
+
+        self.value.lock(|value| {
+            let storage = &mut *value.borrow_mut();
+            if !storage.occupied {
+                return Ok(None);
+            }
+            let _clear = ClearOnDrop(&mut storage.occupied);
+            // Safety: `occupied == true` guarantees `storage.state` is initialized.
+            let state = unsafe { storage.state.assume_init_ref() };
+            f(state).map(Some)
+        })
     }
 }
 
-impl<const OVERLAY_CAP: usize, const SCENE_CAP: usize> Default for StandardReplicaSlot<OVERLAY_CAP, SCENE_CAP> {
+impl<const OVERLAY_CAP: usize, const SCENE_CAP: usize, const RULE_CAP: usize> Default
+    for StandardReplicaSlot<OVERLAY_CAP, SCENE_CAP, RULE_CAP>
+{
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const OVERLAY_CAP: usize, const SCENE_CAP: usize> fmt::Debug for StandardReplicaSlot<OVERLAY_CAP, SCENE_CAP> {
+impl<const OVERLAY_CAP: usize, const SCENE_CAP: usize, const RULE_CAP: usize> fmt::Debug
+    for StandardReplicaSlot<OVERLAY_CAP, SCENE_CAP, RULE_CAP>
+{
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StandardReplicaSlot").finish_non_exhaustive()
     }
 }
 
-impl<const OVERLAY_CAP: usize, const SCENE_CAP: usize> PartialEq for StandardReplicaSlot<OVERLAY_CAP, SCENE_CAP> {
+impl<const OVERLAY_CAP: usize, const SCENE_CAP: usize, const RULE_CAP: usize> PartialEq
+    for StandardReplicaSlot<OVERLAY_CAP, SCENE_CAP, RULE_CAP>
+{
     fn eq(&self, other: &Self) -> bool {
         core::ptr::eq(self, other)
     }
 }
 
-impl<const OVERLAY_CAP: usize, const SCENE_CAP: usize> Eq for StandardReplicaSlot<OVERLAY_CAP, SCENE_CAP> {}
+impl<const OVERLAY_CAP: usize, const SCENE_CAP: usize, const RULE_CAP: usize> Eq
+    for StandardReplicaSlot<OVERLAY_CAP, SCENE_CAP, RULE_CAP>
+{
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum StandardError {

@@ -1,7 +1,9 @@
 #[allow(unused_imports)]
 use super::*;
 use crate::lighting::Rgb8;
-use crate::lighting::compositor::{Contribution, LightingSource, RenderInput as SourceRenderInput};
+use crate::lighting::compositor::{
+    Contribution, FrameTarget, LightingSource, RenderError, RenderInput as SourceRenderInput,
+};
 use crate::lighting::context::{LayerState, LightingContext, LightingContextProvider};
 use crate::lighting::effect::{BuiltinEffect, LightingEffect};
 use crate::lighting::source::LayerPolicy;
@@ -138,6 +140,24 @@ impl StylePool {
         self.used = 0;
     }
 
+    pub(super) unsafe fn init_empty_in_place(dst: *mut Self) {
+        let _exhaustive = |this: &Self| {
+            let Self { styles: _, used: _ } = this;
+        };
+        unsafe {
+            let styles = core::ptr::addr_of_mut!((*dst).styles) as *mut BuiltinEffect;
+            for index in 0..SCENE_STYLE_CAP {
+                styles.add(index).write(BuiltinEffect::Solid { color: Rgb8::BLACK });
+            }
+            core::ptr::addr_of_mut!((*dst).used).write(0);
+        }
+    }
+
+    pub(super) fn copy_from(&mut self, other: &Self) {
+        self.styles.copy_from_slice(&other.styles);
+        self.used = other.used;
+    }
+
     fn find(&self, effect: BuiltinEffect) -> Option<u8> {
         (0..SCENE_STYLE_CAP)
             .find(|&index| self.holds(index) && self.styles[index] == effect)
@@ -167,12 +187,11 @@ const EMPTY_INTERNED_CELL: InternedSceneCell = InternedSceneCell {
 ///
 /// Cells are unique per `(layer, slot)` and grouped by layer. Order within a
 /// layer is irrelevant because same-layer cells can never target the same
-/// slot. `layer_offsets[layer]..layer_offsets[layer + 1]` is that layer's run.
+/// slot.
 #[derive(Copy, Clone, Debug)]
 pub struct SceneTable<const CAP: usize> {
     cells: [InternedSceneCell; CAP],
     len: usize,
-    layer_offsets: [u16; LayerState::CAPACITY as usize + 1],
     pub(super) pool: StylePool,
     policy: LayerPolicy,
 }
@@ -182,10 +201,36 @@ impl<const CAP: usize> SceneTable<CAP> {
         Self {
             cells: [EMPTY_INTERNED_CELL; CAP],
             len: 0,
-            layer_offsets: [0; LayerState::CAPACITY as usize + 1],
             pool: StylePool::new(),
             policy: LayerPolicy::ActiveStack,
         }
+    }
+
+    pub(super) unsafe fn init_empty_in_place(dst: *mut Self) {
+        let _exhaustive = |this: &Self| {
+            let Self {
+                cells: _,
+                len: _,
+                pool: _,
+                policy: _,
+            } = this;
+        };
+        unsafe {
+            let cells = core::ptr::addr_of_mut!((*dst).cells) as *mut InternedSceneCell;
+            for index in 0..CAP {
+                cells.add(index).write(EMPTY_INTERNED_CELL);
+            }
+            core::ptr::addr_of_mut!((*dst).len).write(0);
+            StylePool::init_empty_in_place(core::ptr::addr_of_mut!((*dst).pool));
+            core::ptr::addr_of_mut!((*dst).policy).write(LayerPolicy::ActiveStack);
+        }
+    }
+
+    pub(super) fn copy_from(&mut self, other: &Self) {
+        self.cells[..other.len].copy_from_slice(&other.cells[..other.len]);
+        self.len = other.len;
+        self.pool.copy_from(&other.pool);
+        self.policy = other.policy;
     }
 
     pub const fn len(&self) -> usize {
@@ -233,20 +278,10 @@ impl<const CAP: usize> SceneTable<CAP> {
                 }
             }
             None => {
-                let layer = cell.layer as usize;
-                let insert_at = if layer < LayerState::CAPACITY as usize {
-                    self.layer_offsets[layer + 1] as usize
-                } else {
-                    self.cells[..self.len].partition_point(|held| held.layer <= cell.layer)
-                };
+                let insert_at = self.cells[..self.len].partition_point(|held| held.layer <= cell.layer);
                 self.cells.copy_within(insert_at..self.len, insert_at + 1);
                 self.cells[insert_at] = interned;
                 self.len += 1;
-                if layer < LayerState::CAPACITY as usize {
-                    for offset in &mut self.layer_offsets[layer + 1..] {
-                        *offset += 1;
-                    }
-                }
             }
         }
         Ok(())
@@ -278,11 +313,6 @@ impl<const CAP: usize> SceneTable<CAP> {
             let removed = self.cells[index].style;
             self.len -= 1;
             self.cells.copy_within(index + 1..self.len + 1, index);
-            if (layer as usize) < LayerState::CAPACITY as usize {
-                for offset in &mut self.layer_offsets[layer as usize + 1..] {
-                    *offset -= 1;
-                }
-            }
             self.release(removed);
             true
         } else {
@@ -292,7 +322,6 @@ impl<const CAP: usize> SceneTable<CAP> {
 
     pub fn clear(&mut self) {
         self.len = 0;
-        self.layer_offsets.fill(0);
         self.pool.clear();
     }
 
@@ -305,18 +334,51 @@ impl<const CAP: usize> SceneTable<CAP> {
         chunk
     }
 
-    fn layer_bounds(&self, layer: u8) -> (usize, usize) {
-        let layer = layer as usize;
-        if layer < LayerState::CAPACITY as usize {
-            (
-                self.layer_offsets[layer] as usize,
-                self.layer_offsets[layer + 1] as usize,
-            )
-        } else {
-            let start = self.cells[..self.len].partition_point(|cell| cell.layer < layer as u8);
-            let end = self.cells[..self.len].partition_point(|cell| cell.layer <= layer as u8);
-            (start, end)
+    fn for_each_active_layer<'a>(&'a self, context: &LightingContext, mut visit: impl FnMut(&'a [InternedSceneCell])) {
+        let effective = context.layers.effective;
+        match self.policy {
+            LayerPolicy::EffectiveOnly => {
+                let (start, end) = self.layer_bounds(effective);
+                if start < end {
+                    visit(&self.cells[start..end]);
+                }
+            }
+            LayerPolicy::ActiveStack => {
+                let default = context.layers.default;
+                let (start, end) = self.layer_bounds(default);
+                if start < end {
+                    visit(&self.cells[start..end]);
+                }
+                let mut mask = context.layers.active_bits();
+                if default < LayerState::CAPACITY {
+                    mask &= !(1u64 << default);
+                }
+                if effective < LayerState::CAPACITY {
+                    mask &= !(1u64 << effective);
+                }
+                while mask != 0 {
+                    let layer = mask.trailing_zeros() as u8;
+                    mask &= mask - 1;
+                    let (start, end) = self.layer_bounds(layer);
+                    if start < end {
+                        visit(&self.cells[start..end]);
+                    }
+                }
+                if effective != default {
+                    let (start, end) = self.layer_bounds(effective);
+                    if start < end {
+                        visit(&self.cells[start..end]);
+                    }
+                }
+            }
         }
+    }
+
+    fn layer_bounds(&self, layer: u8) -> (usize, usize) {
+        let active = &self.cells[..self.len];
+        let start = active.partition_point(|cell| cell.layer < layer);
+        let end = start + active[start..].partition_point(|cell| cell.layer == layer);
+        (start, end)
     }
 
     fn cell_for_layer(&self, layer: u8, wanted: &mut usize) -> Option<SceneTableCell> {
@@ -370,18 +432,22 @@ impl<const CAP: usize> SceneTable<CAP> {
             }
             LayerPolicy::ActiveStack => {
                 let default = context.layers.default;
-                let mut included = 0;
-                for layer in 0..LayerState::CAPACITY {
-                    if layer == default || layer == effective || context.layers.is_active(layer) {
-                        let layer = layer as usize;
-                        included += self.layer_offsets[layer + 1] as usize - self.layer_offsets[layer] as usize;
-                    }
+                let (start, end) = self.layer_bounds(default);
+                let mut included = end - start;
+                let mut mask = context.layers.active_bits();
+                if default < LayerState::CAPACITY {
+                    mask &= !(1u64 << default);
                 }
-                if default >= LayerState::CAPACITY {
-                    let (start, end) = self.layer_bounds(default);
+                if effective < LayerState::CAPACITY {
+                    mask &= !(1u64 << effective);
+                }
+                while mask != 0 {
+                    let layer = mask.trailing_zeros() as u8;
+                    mask &= mask - 1;
+                    let (start, end) = self.layer_bounds(layer);
                     included += end - start;
                 }
-                if effective >= LayerState::CAPACITY && effective != default {
+                if effective != default {
                     let (start, end) = self.layer_bounds(effective);
                     included += end - start;
                 }
@@ -426,5 +492,39 @@ where
                 .effect
                 .sample(input.now_ms),
         )
+    }
+
+    fn validate_slots(&self, frame_len: usize, input: &SourceRenderInput<'_, Context>) -> Result<(), RenderError> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let mut err = Ok(());
+        self.for_each_active_layer(input.context.lighting_context(), |slice| {
+            if err.is_ok() {
+                for held in slice {
+                    if held.slot.index() >= frame_len {
+                        err = Err(RenderError::SlotOutOfRange {
+                            slot: held.slot,
+                            frame_len,
+                        });
+                        return;
+                    }
+                }
+            }
+        });
+        err
+    }
+
+    fn render_into(&mut self, input: &SourceRenderInput<'_, Context>, target: &mut FrameTarget<'_, Rgb8>) {
+        if self.len == 0 {
+            return;
+        }
+        self.for_each_active_layer(input.context.lighting_context(), |slice| {
+            for held in slice {
+                if let Some(effect) = self.pool.get(held.style) {
+                    target.emit(held.slot, Contribution::Opaque(effect.sample(input.now_ms)));
+                }
+            }
+        });
     }
 }

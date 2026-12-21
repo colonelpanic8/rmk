@@ -1,3 +1,5 @@
+use core::num::NonZeroU64;
+
 use rmk_types::action::LightAction;
 
 use super::effect::EffectSample;
@@ -34,6 +36,10 @@ pub struct RenderInput<'a, Context> {
 /// Targets are exposed separately so the transaction can validate the whole
 /// source before changing the frame. That makes an invalid target atomic.
 pub trait LightingSource<C, Context> {
+    /// Called once per render transaction before the source is addressed, so
+    /// a source can evaluate per-frame state once instead of per index.
+    fn prepare(&mut self, _input: &RenderInput<'_, Context>) {}
+
     fn len(&self, input: &RenderInput<'_, Context>) -> usize;
     fn slot(&self, index: usize, input: &RenderInput<'_, Context>) -> LedSlot;
     /// Sample one previously validated target.
@@ -45,6 +51,29 @@ pub trait LightingSource<C, Context> {
 
     fn is_empty(&self, input: &RenderInput<'_, Context>) -> bool {
         self.len(input) == 0
+    }
+
+    /// Validate every target slot before the transaction mutates the frame.
+    fn validate_slots(&self, frame_len: usize, input: &RenderInput<'_, Context>) -> Result<(), RenderError> {
+        for index in 0..self.len(input) {
+            let slot = self.slot(index, input);
+            if slot.index() >= frame_len {
+                return Err(RenderError::SlotOutOfRange { slot, frame_len });
+            }
+        }
+        Ok(())
+    }
+
+    /// Emit all validated contributions into `target` in a single sequential pass.
+    fn render_into(&mut self, input: &RenderInput<'_, Context>, target: &mut FrameTarget<'_, C>)
+    where
+        C: Copy,
+    {
+        for index in 0..self.len(input) {
+            let slot = self.slot(index, input);
+            let contribution = self.contribution(index, input);
+            target.emit(slot, contribution);
+        }
     }
 
     /// Claim a `LightAction` ahead of the engine's built-in handling.
@@ -239,6 +268,22 @@ impl<C: Copy + Eq, const N: usize> Compositor<C, N> {
         }
     }
 
+    pub(crate) unsafe fn init_in_place(dst: *mut Self, fill: C) {
+        let _exhaustive = |this: &Self| {
+            let Self {
+                committed: LogicalFrame { pixels: _ },
+                has_committed: _,
+            } = this;
+        };
+        unsafe {
+            let pixels = core::ptr::addr_of_mut!((*dst).committed.pixels) as *mut C;
+            for index in 0..N {
+                pixels.add(index).write(fill);
+            }
+            core::ptr::addr_of_mut!((*dst).has_committed).write(false);
+        }
+    }
+
     pub fn begin<'a, 'context, Context>(
         &'a self,
         now_ms: u64,
@@ -279,10 +324,44 @@ impl<C: Copy + Eq, const N: usize> Compositor<C, N> {
     }
 }
 
+/// Write target for [`LightingSource::render_into`].
+pub struct FrameTarget<'a, C> {
+    pixels: &'a mut [C],
+    deadlines: &'a mut [Option<NonZeroU64>],
+    now_ms: u64,
+}
+
+impl<C: Copy> FrameTarget<'_, C> {
+    #[inline]
+    pub fn emit(&mut self, slot: LedSlot, contribution: Contribution<C>) {
+        let index = slot.index();
+        match contribution {
+            Contribution::Transparent { next_change_ms } => {
+                self.deadlines[index] =
+                    earliest_nz(self.deadlines[index], future_deadline_nz(self.now_ms, next_change_ms));
+            }
+            Contribution::Opaque(sample) => {
+                self.pixels[index] = sample.color;
+                // Opaque replacement intentionally erases all deadlines
+                // belonging to sources hidden below this winner.
+                self.deadlines[index] = future_deadline_nz(self.now_ms, sample.next_change_ms);
+            }
+        }
+    }
+
+    /// Fill every slot with the same opaque sample without per-slot work.
+    #[inline]
+    pub fn fill_opaque(&mut self, sample: EffectSample<C>) {
+        self.pixels.fill(sample.color);
+        self.deadlines
+            .fill(future_deadline_nz(self.now_ms, sample.next_change_ms));
+    }
+}
+
 pub struct RenderTransaction<'a, 'context, C, Context, const N: usize> {
     compositor: &'a Compositor<C, N>,
     frame: &'a mut LogicalFrame<C, N>,
-    deadlines: [Option<u64>; N],
+    deadlines: [Option<NonZeroU64>; N],
     input: RenderInput<'context, Context>,
     last_priority: Option<u8>,
 }
@@ -300,29 +379,15 @@ impl<C: Copy + Eq, Context, const N: usize> RenderTransaction<'_, '_, C, Context
             });
         }
 
+        source.prepare(&self.input);
         // Validate every target before mutating anything.
-        for index in 0..source.len(&self.input) {
-            let slot = source.slot(index, &self.input);
-            if slot.index() >= N {
-                return Err(RenderError::SlotOutOfRange { slot, frame_len: N });
-            }
-        }
-
-        for index in 0..source.len(&self.input) {
-            let slot = source.slot(index, &self.input).index();
-            match source.contribution(index, &self.input) {
-                Contribution::Transparent { next_change_ms } => {
-                    self.deadlines[slot] =
-                        earliest(self.deadlines[slot], future_deadline(self.input.now_ms, next_change_ms));
-                }
-                Contribution::Opaque(sample) => {
-                    self.frame.pixels[slot] = sample.color;
-                    // Opaque replacement intentionally erases all deadlines
-                    // belonging to sources hidden below this winner.
-                    self.deadlines[slot] = future_deadline(self.input.now_ms, sample.next_change_ms);
-                }
-            }
-        }
+        source.validate_slots(N, &self.input)?;
+        let mut target = FrameTarget {
+            pixels: &mut self.frame.pixels,
+            deadlines: &mut self.deadlines,
+            now_ms: self.input.now_ms,
+        };
+        source.render_into(&self.input, &mut target);
         self.last_priority = Some(priority);
         Ok(())
     }
@@ -334,31 +399,38 @@ impl<C: Copy + Eq, Context, const N: usize> RenderTransaction<'_, '_, C, Context
     pub fn finish_with(self, transform: &mut impl OutputTransform<C>) -> RenderResult {
         let now_ms = self.input.now_ms;
         let mut next_wake_ms = None;
+        let mut changed = !self.compositor.has_committed;
+        let committed = &self.compositor.committed.pixels;
         for slot_index in 0..N {
             let slot = LedSlot::from_index(slot_index);
             let before = self.frame.pixels[slot_index];
             let after = transform.transform(slot, before);
             self.frame.pixels[slot_index] = after;
-            let transformed_deadline = transform.next_change_ms(slot, before, after, self.deadlines[slot_index]);
-            next_wake_ms = earliest(next_wake_ms, future_deadline(now_ms, transformed_deadline));
+            if after != committed[slot_index] {
+                changed = true;
+            }
+            let source_deadline = self.deadlines[slot_index].map(NonZeroU64::get);
+            let transformed_deadline = transform.next_change_ms(slot, before, after, source_deadline);
+            next_wake_ms = earliest_nz(next_wake_ms, future_deadline_nz(now_ms, transformed_deadline));
         }
 
         RenderResult {
-            changed: !self.compositor.has_committed || self.frame.pixels != self.compositor.committed.pixels,
-            next_wake_ms,
+            changed,
+            next_wake_ms: next_wake_ms.map(NonZeroU64::get),
         }
     }
 }
 
-fn future_deadline(now_ms: u64, deadline: Option<u64>) -> Option<u64> {
+fn future_deadline_nz(now_ms: u64, deadline: Option<u64>) -> Option<NonZeroU64> {
     match deadline {
-        Some(deadline) if deadline > now_ms => Some(deadline),
-        Some(_) => now_ms.checked_add(1),
+        // Any value strictly greater than `now_ms >= 0` is nonzero.
+        Some(deadline) if deadline > now_ms => NonZeroU64::new(deadline),
+        Some(_) => now_ms.checked_add(1).and_then(NonZeroU64::new),
         None => None,
     }
 }
 
-fn earliest(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+fn earliest_nz(left: Option<NonZeroU64>, right: Option<NonZeroU64>) -> Option<NonZeroU64> {
     match (left, right) {
         (Some(left), Some(right)) => Some(left.min(right)),
         (Some(value), None) | (None, Some(value)) => Some(value),
