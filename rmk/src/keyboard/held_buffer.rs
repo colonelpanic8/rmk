@@ -4,12 +4,14 @@ use rmk_types::morse::MorsePattern;
 
 use crate::event::{KeyboardEvent, KeyboardEventSource};
 
+// TODO: Make the buffer size configurable
+pub(crate) const HOLD_BUFFER_SIZE: usize = 16;
+
 /// The buffer of held keys.
 #[derive(Debug, Default, Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct HeldBuffer {
-    // TODO: Make the buffer size configurable
-    pub(crate) keys: heapless::Vec<HeldKey, 16>,
+    pub(crate) keys: heapless::Vec<HeldKey, HOLD_BUFFER_SIZE>,
 }
 
 impl HeldBuffer {

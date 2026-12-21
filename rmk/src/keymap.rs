@@ -27,8 +27,6 @@ use crate::keyboard::macros::Macros;
 #[cfg(feature = "host_lock")]
 use crate::matrix::MatrixState;
 
-pub(crate) const HOLD_BUFFER_SIZE: usize = 16;
-
 /// All allocated data needed to build a [`KeyMap`].
 pub struct KeymapData<
     const ROW: usize,
