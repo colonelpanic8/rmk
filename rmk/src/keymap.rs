@@ -636,6 +636,27 @@ impl<'a> KeyMap<'a> {
         inner.update_tri_layer();
     }
 
+    pub(crate) fn auto_mouse_layer_config_len(&self) -> usize {
+        self.inner.borrow().behavior.auto_mouse_layer.len()
+    }
+
+    pub(crate) fn with_auto_mouse_layer_config<R>(
+        &self,
+        idx: usize,
+        f: impl FnOnce(AutoMouseLayerConfigRef<'_>) -> R,
+    ) -> Option<R> {
+        let inner = self.inner.borrow();
+        if let Some(configs) = &inner.behavior.runtime_auto_mouse_layer {
+            configs.get(idx).map(|c| f(AutoMouseLayerConfigRef::Runtime(c)))
+        } else {
+            inner
+                .behavior
+                .auto_mouse_layer
+                .get(idx)
+                .map(|c| f(AutoMouseLayerConfigRef::Static(c)))
+        }
+    }
+
     pub(crate) fn auto_mouse_layer_configs(
         &self,
     ) -> heapless::Vec<rmk_types::auto_mouse::AutoMouseLayerConfig, { crate::MAX_AUTO_MOUSE_LAYERS }> {

@@ -30,6 +30,19 @@ use crate::event::{
 use crate::split::serial::{HalfDuplexPeripheralDriver, SerialSplitDriver};
 use crate::state::update_status;
 
+// Not inlined, so `trouble_host::new`'s by-value temporaries leave the stack before the BLE tasks are polled.
+#[cfg(feature = "_ble")]
+#[inline(never)]
+fn build_peripheral_ble_stack<'a, C: Controller>(
+    controller: C,
+    resources: &'a mut HostResources<DefaultPacketPool, 1, 0>,
+    address: [u8; 6],
+) -> Stack<'a, C, DefaultPacketPool> {
+    trouble_host::new(controller, resources)
+        .set_random_address(Address::random(address))
+        .build()
+}
+
 /// Run the split peripheral service. On BLE builds this owns the peripheral's
 /// whole BLE stack, sized to its single link (the central) — nothing else
 /// uses it.
@@ -68,9 +81,7 @@ pub async fn run_rmk_split_peripheral<
         crate::ble::rng::init(&controller).await;
         // One central connection; ATT/SMP/signalling do not need dynamic L2CAP slots.
         let mut resources: HostResources<DefaultPacketPool, 1, 0> = HostResources::new();
-        let stack = trouble_host::new(controller, &mut resources)
-            .set_random_address(Address::random(address))
-            .build();
+        let stack = build_peripheral_ble_stack(controller, &mut resources, address);
         crate::split::ble::peripheral::initialize_nrf_ble_split_peripheral_and_run(id, &stack).await;
     }
 }

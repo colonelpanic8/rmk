@@ -491,14 +491,24 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
         app_link.mark_up();
 
         // Send the current state when the session starts.
-        for message in [
-            SplitMessage::ConnectionStatus(crate::state::current_connection_status()),
-            SplitMessage::KeyboardIndicator(crate::keyboard::current_led_indicator().into_bits()),
-            SplitMessage::SleepState(crate::state::current_sleep_state()),
-        ] {
-            if self.send(&message).await.is_err() {
-                return;
-            }
+        if self
+            .send(&SplitMessage::ConnectionStatus(
+                crate::state::current_connection_status(),
+            ))
+            .await
+            .is_err()
+            || self
+                .send(&SplitMessage::KeyboardIndicator(
+                    crate::keyboard::current_led_indicator().into_bits(),
+                ))
+                .await
+                .is_err()
+            || self
+                .send(&SplitMessage::SleepState(crate::state::current_sleep_state()))
+                .await
+                .is_err()
+        {
+            return;
         }
         if self
             .send(&SplitMessage::LayerState(super::current_layer_state()))

@@ -42,7 +42,9 @@ use crate::channel::{BLE_PROFILE_CHANNEL, BLE_REPORT_CHANNEL, LED_SIGNAL};
 use crate::config::{BleBatteryConfig, DeviceConfig, RmkConfig};
 use crate::core_traits::Runnable;
 use crate::event::SubscribableEvent;
-use crate::hid::{Report, run_led_reader};
+#[cfg(feature = "steno")]
+use crate::hid::StenoReport;
+use crate::hid::{KeyboardReport, MouseReport, Report, run_led_reader};
 use crate::sleep::{report_activity, request_sleep};
 #[cfg(feature = "split")]
 use crate::split::PeripheralMatrixConfig;
@@ -356,7 +358,7 @@ where
                 keyboard.await
             };
             // Sessions receive a connection per slot and send the slot ID back for reconnection.
-            let conn_channels = core::array::from_fn(|_| Channel::new());
+            let conn_channels = array_from_fn(|_| Channel::new());
             let ended = Channel::new();
             let sessions = pin!(run_peripheral_sessions(
                 &conn_channels,
@@ -467,7 +469,6 @@ async fn run_ble_keyboard<
             let advertised_name = name::render(profile_id);
             let local_address = cfg!(feature = "ext_adv")
                 .then(|| BdAddr::new(crate::ble::profile::profile_address(address, profile_id)));
-            let bond = profile_manager.bond_info(profile_id);
 
             let advertise_and_connect = async {
                 // Advertise only while this profile has no link and a worker is free.
@@ -487,22 +488,27 @@ async fn run_ble_keyboard<
                 };
 
                 let fast_until = start + FAST_ADV;
-                let adv = match &bond {
-                    #[cfg(feature = "dongle")]
-                    Some(bond) if profile_id == DONGLE_PROFILE => Adv::Directed(bond.info.identity.addr),
-                    #[cfg(feature = "dongle")]
-                    None if profile_id == DONGLE_PROFILE => Adv::DongleSeeking,
-                    bond => Adv::Host {
-                        name: name.first().map_or(advertised_name.as_str(), |name| name.as_str()),
-                        fast: (bond.is_some() || profile_manager.is_pairing(profile_id)) && Instant::now() < fast_until,
-                    },
+                let (adv, stop) = {
+                    let bond = profile_manager.bond_info(profile_id);
+                    let adv = match &bond {
+                        #[cfg(feature = "dongle")]
+                        Some(bond) if profile_id == DONGLE_PROFILE => Adv::Directed(bond.info.identity.addr),
+                        #[cfg(feature = "dongle")]
+                        None if profile_id == DONGLE_PROFILE => Adv::DongleSeeking,
+                        bond => Adv::Host {
+                            name: name.first().map_or(advertised_name.as_str(), |name| name.as_str()),
+                            fast: (bond.is_some() || profile_manager.is_pairing(profile_id))
+                                && Instant::now() < fast_until,
+                        },
+                    };
+                    // Fast advertising stops early, so it restarts at the slow interval.
+                    let stop = match adv {
+                        Adv::Host { fast: true, .. } => fast_until,
+                        _ => start + ADV_PERIOD,
+                    };
+                    set_stack_bond(stack, bond.map(|bond| bond.info));
+                    (adv, stop)
                 };
-                // Fast advertising stops early, so it restarts at the slow interval.
-                let stop = match adv {
-                    Adv::Host { fast: true, .. } => fast_until,
-                    _ => start + ADV_PERIOD,
-                };
-                set_stack_bond(stack, bond.as_ref().map(|bond| bond.info.clone()));
                 set_ble_state(profile_id, BleState::Advertising);
                 advertise(
                     &mut peripheral,
@@ -623,9 +629,16 @@ async fn run_ble_keyboard<
 
             let conn = gatt_conn.raw();
             let peer = conn.peer_identity();
-            let own_host = bond
-                .as_ref()
-                .is_some_and(|bond| bond.info.identity.match_identity(&peer));
+            let (has_bond, own_host) = {
+                let bond = profile_manager.bond_info(profile_id);
+                (
+                    bond.is_some(),
+                    bond.as_ref()
+                        .is_some_and(|bond| bond.info.identity.match_identity(&peer)),
+                )
+            };
+            #[cfg(not(feature = "dongle"))]
+            let _ = has_bond;
             // A replaced advertisement can still deliver a late connection.
             #[cfg(feature = "ext_adv")]
             if conn.local_address() != local_address {
@@ -634,7 +647,7 @@ async fn run_ble_keyboard<
                 continue;
             }
             #[cfg(feature = "dongle")]
-            if profile_id == DONGLE_PROFILE && bond.is_some() && !own_host {
+            if profile_id == DONGLE_PROFILE && has_bond && !own_host {
                 warn!("[ble] peer does not match its dongle profile");
                 disconnect(&gatt_conn).await;
                 continue;
@@ -651,7 +664,7 @@ async fn run_ble_keyboard<
                 error!("Set bondable error: {:?}", e);
                 continue;
             }
-            if let Some(bond) = bond {
+            if let Some(bond) = profile_manager.bond_info(profile_id) {
                 if own_host {
                     match ClientAttTableView::try_from_raw(&bond.cccd_table) {
                         Ok(view) => server.set_client_att_table(conn, &view),
@@ -1129,15 +1142,27 @@ async fn serve_keyboard_connection<
                     error!("Failed to send report: {:?}", e);
                 }
             }
-            for report in [
-                Report::KeyboardReport(Default::default()),
-                Report::MouseReport(Default::default()),
+            const RELEASE_REPORTS: &[Report] = &[
+                Report::KeyboardReport(KeyboardReport {
+                    modifier: 0,
+                    reserved: 0,
+                    leds: 0,
+                    keycodes: [0; 6],
+                }),
+                Report::MouseReport(MouseReport {
+                    buttons: 0,
+                    x: 0,
+                    y: 0,
+                    wheel: 0,
+                    pan: 0,
+                }),
                 Report::MediaKeyboardReport(MediaKeyboardReport { usage_id: 0 }),
                 Report::SystemControlReport(SystemControlReport { usage_id: 0 }),
                 #[cfg(feature = "steno")]
-                Report::StenoReport(Default::default()),
-            ] {
-                let _ = hid.write_report(&report).await;
+                Report::StenoReport(StenoReport { keys: [0; 8] }),
+            ];
+            for report in RELEASE_REPORTS {
+                let _ = hid.write_report(report).await;
             }
         }
     };

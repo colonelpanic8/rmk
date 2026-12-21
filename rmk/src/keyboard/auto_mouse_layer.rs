@@ -65,27 +65,34 @@ impl<'a, 'k> AutoMouseLayerRunner<'a, 'k> {
 
     fn load_entries(keymap: &KeyMap<'_>) -> (Vec<EntryState, MAX_AUTO_MOUSE_LAYERS>, bool) {
         let num_layer = keymap.num_layer();
-        let configs = keymap.auto_mouse_layer_configs();
-        let mut entries = Vec::new();
+        let count = keymap.auto_mouse_layer_config_len();
+        let mut entries: Vec<EntryState, MAX_AUTO_MOUSE_LAYERS> = Vec::new();
         let mut any_action_event_configured = false;
-        for config in configs.iter().cloned() {
-            if (config.target_layer as usize) >= num_layer {
+        for config_idx in 0..count {
+            let Some((device_id, target_layer, uses_action_events)) = keymap
+                .with_auto_mouse_layer_config(config_idx, |config| {
+                    (
+                        config.device_id,
+                        config.target_layer,
+                        config.deactivate_on_key || config.reset_timeout_on_key,
+                    )
+                })
+            else {
+                continue;
+            };
+            if (target_layer as usize) >= num_layer {
                 warn!(
                     "auto_mouse_layer: configured target_layer {} is out of range (keymap has {} layers); \
                      entry for device_id {:?} will be ignored",
-                    config.target_layer, num_layer, config.device_id
+                    target_layer, num_layer, device_id
                 );
                 continue;
             }
-            // threshold == 0 would short-circuit motion detection — guard against
-            // a misconfigured Rust-API caller bypassing AutoMouseLayerConfig::new.
-            let mut config = EntryConfig::from(config);
-            config.threshold = config.threshold.max(1);
-            any_action_event_configured |= config.deactivate_on_key || config.reset_timeout_on_key;
-            let device_id = config.device_id;
+            any_action_event_configured |= uses_action_events;
             if entries
                 .push(EntryState {
-                    config,
+                    config_idx: config_idx as u8,
+                    target_layer,
                     self_activated: false,
                     deadline: None,
                     overlap_warned: false,
@@ -102,15 +109,31 @@ impl<'a, 'k> AutoMouseLayerRunner<'a, 'k> {
     }
 
     async fn on_pointing_event(&mut self, event: PointingEvent) {
-        let Some(idx) = match_entry(&self.entries, event.device_id) else {
+        let Some(idx) = match_entry(&self.entries, event.device_id, |config_idx| {
+            self.keymap
+                .with_auto_mouse_layer_config(config_idx as usize, |c| c.device_id)
+                .flatten()
+        }) else {
             return;
         };
-        if !is_cursor_motion(&event, self.entries[idx].config.threshold) {
+        let Some((threshold, timeout)) = self
+            .keymap
+            .with_auto_mouse_layer_config(self.entries[idx].config_idx as usize, |c| {
+                // threshold == 0 would short-circuit motion detection — guard against
+                // a misconfigured Rust-API caller bypassing AutoMouseLayerConfig::new.
+                (c.threshold.max(1), c.timeout)
+            })
+        else {
+            return;
+        };
+        if !is_cursor_motion(&event, threshold) {
             return;
         }
-        let target_layer = self.entries[idx].config.target_layer;
+        let target_layer = self.entries[idx].target_layer;
         let activated_by_us = self.keymap.activate_layer_if_inactive(target_layer);
-        if pointing_step(&mut self.entries, idx, Instant::now(), activated_by_us) == PointingOutcome::OverlapFirstSeen {
+        if pointing_step(&mut self.entries, idx, timeout, Instant::now(), activated_by_us)
+            == PointingOutcome::OverlapFirstSeen
+        {
             warn!(
                 "auto_mouse_layer: layer {} is already active when motion was detected; \
                  the layer is likely driven by another key (MO/TG). The auto mouse layer \
@@ -124,12 +147,12 @@ impl<'a, 'k> AutoMouseLayerRunner<'a, 'k> {
         // Layer turned off externally (MO/TG key etc.) — release our hold.
         let keymap = self.keymap;
         for entry in self.entries.iter_mut() {
-            if entry.self_activated && !keymap.is_layer_active(entry.config.target_layer) {
+            if entry.self_activated && !keymap.is_layer_active(entry.target_layer) {
                 entry.self_activated = false;
                 entry.deadline = None;
                 trace!(
                     "auto_mouse_layer: cleared tracking for layer {} (top now {})",
-                    entry.config.target_layer, top
+                    entry.target_layer, top
                 );
             }
         }
@@ -142,7 +165,11 @@ impl<'a, 'k> AutoMouseLayerRunner<'a, 'k> {
         if !self.entries.iter().any(|e| e.self_activated) {
             return;
         }
-        for layer in keypress_step(&mut self.entries, event.action, Instant::now()) {
+        let keymap = self.keymap;
+        let released = keypress_step(&mut self.entries, event.action, Instant::now(), |config_idx, f| {
+            let _ = keymap.with_auto_mouse_layer_config(config_idx as usize, f);
+        });
+        for layer in released {
             self.keymap.deactivate_layer_if_active(layer);
         }
     }
@@ -165,10 +192,12 @@ impl<'a, 'k> AutoMouseLayerRunner<'a, 'k> {
     }
 }
 
-/// Per-entry runtime state.
+/// Per-entry runtime state. Configuration lives in [`KeyMap`] and is queried
+/// by `config_idx` instead of cloned here.
 #[derive(Clone)]
 struct EntryState {
-    config: EntryConfig,
+    config_idx: u8,
+    target_layer: u8,
     /// `true` while this entry is holding the layer active. Multiple entries
     /// may hold the same layer simultaneously when they share `target_layer`.
     self_activated: bool,
@@ -180,31 +209,7 @@ struct EntryState {
     overlap_warned: bool,
 }
 
-#[derive(Clone)]
-struct EntryConfig {
-    device_id: Option<u8>,
-    target_layer: u8,
-    timeout: Duration,
-    threshold: u16,
-    deactivate_on_key: bool,
-    extra_mouse_keys: heapless::Vec<KeyCode, { rmk_types::auto_mouse::MAX_AUTO_MOUSE_LAYER_EXTRA_KEYS }>,
-    reset_timeout_on_key: bool,
-}
-
-impl From<rmk_types::auto_mouse::AutoMouseLayerConfig> for EntryConfig {
-    fn from(config: rmk_types::auto_mouse::AutoMouseLayerConfig) -> Self {
-        let extra_mouse_keys = config.extra_mouse_keys.into_iter().collect();
-        Self {
-            device_id: config.device_id,
-            target_layer: config.target_layer,
-            timeout: Duration::from_millis(config.timeout_ms as u64),
-            threshold: config.threshold,
-            deactivate_on_key: config.deactivate_on_key,
-            extra_mouse_keys,
-            reset_timeout_on_key: config.reset_timeout_on_key,
-        }
-    }
-}
+const _: () = core::assert!(core::mem::size_of::<EntryState>() <= 24);
 
 #[derive(Debug, PartialEq, Eq)]
 enum PointingOutcome {
@@ -264,17 +269,24 @@ fn earliest_deadline(entries: &[EntryState]) -> Option<Instant> {
 /// Exact `device_id` match wins; otherwise the first entry with
 /// `device_id == None` is used as a fallback. Returns `None` if the event
 /// matches neither.
-fn match_entry(entries: &[EntryState], device_id: u8) -> Option<usize> {
-    if let Some(i) = entries.iter().position(|e| e.config.device_id == Some(device_id)) {
-        return Some(i);
+fn match_entry(
+    entries: &[EntryState],
+    device_id: u8,
+    mut entry_device_id: impl FnMut(u8) -> Option<u8>,
+) -> Option<usize> {
+    let mut fallback = None;
+    for (i, e) in entries.iter().enumerate() {
+        match entry_device_id(e.config_idx) {
+            Some(id) if id == device_id => return Some(i),
+            None if fallback.is_none() => fallback = Some(i),
+            _ => {}
+        }
     }
-    entries.iter().position(|e| e.config.device_id.is_none())
+    fallback
 }
 
 fn layer_still_held(entries: &[EntryState], layer: u8) -> bool {
-    entries
-        .iter()
-        .any(|e| e.self_activated && e.config.target_layer == layer)
+    entries.iter().any(|e| e.self_activated && e.target_layer == layer)
 }
 
 /// Whether some entry other than `idx` self-holds `layer`.
@@ -282,7 +294,7 @@ fn layer_shared_with_other(entries: &[EntryState], idx: usize, layer: u8) -> boo
     entries
         .iter()
         .enumerate()
-        .any(|(i, e)| i != idx && e.self_activated && e.config.target_layer == layer)
+        .any(|(i, e)| i != idx && e.self_activated && e.target_layer == layer)
 }
 
 fn timeout_step(entries: &mut [EntryState], now: Instant) -> Vec<u8, MAX_AUTO_MOUSE_LAYERS> {
@@ -294,7 +306,7 @@ fn timeout_step(entries: &mut [EntryState], now: Instant) -> Vec<u8, MAX_AUTO_MO
         }
         entries[i].self_activated = false;
         entries[i].deadline = None;
-        let layer = entries[i].config.target_layer;
+        let layer = entries[i].target_layer;
         if !layer_still_held(entries, layer) {
             let _ = released.push(layer);
         }
@@ -302,17 +314,23 @@ fn timeout_step(entries: &mut [EntryState], now: Instant) -> Vec<u8, MAX_AUTO_MO
     released
 }
 
-fn pointing_step(entries: &mut [EntryState], idx: usize, now: Instant, activated_by_us: bool) -> PointingOutcome {
-    let target_layer = entries[idx].config.target_layer;
+fn pointing_step(
+    entries: &mut [EntryState],
+    idx: usize,
+    timeout: Duration,
+    now: Instant,
+    activated_by_us: bool,
+) -> PointingOutcome {
+    let target_layer = entries[idx].target_layer;
     let shared_with_other = layer_shared_with_other(entries, idx, target_layer);
     let entry = &mut entries[idx];
     if activated_by_us || shared_with_other {
         entry.self_activated = true;
         entry.overlap_warned = false;
-        entry.deadline = Some(now + entry.config.timeout);
+        entry.deadline = Some(now + timeout);
         PointingOutcome::Holding
     } else if entry.self_activated {
-        entry.deadline = Some(now + entry.config.timeout);
+        entry.deadline = Some(now + timeout);
         PointingOutcome::Idle
     } else if !entry.overlap_warned {
         entry.overlap_warned = true;
@@ -329,58 +347,68 @@ fn pointing_step(entries: &mut [EntryState], idx: usize, now: Instant, activated
 /// Actions that emit no single keycode/modifier set (layer switches, macros,
 /// `Again`/`Repeat`, `GraveEscape`, ...) are unclassifiable and never deactivate;
 /// the timeout path clears the layer instead.
-fn keypress_step(entries: &mut [EntryState], action: Action, now: Instant) -> Vec<u8, MAX_AUTO_MOUSE_LAYERS> {
+fn keypress_step(
+    entries: &mut [EntryState],
+    action: Action,
+    now: Instant,
+    with_config: impl Fn(u8, &mut dyn FnMut(&AutoMouseLayerConfig)),
+) -> Vec<u8, MAX_AUTO_MOUSE_LAYERS> {
     let mut released: Vec<u8, MAX_AUTO_MOUSE_LAYERS> = Vec::new();
     for i in 0..entries.len() {
         if !entries[i].self_activated {
             continue;
         }
-        let cfg = &entries[i].config;
-        // Classify: does this key press cause deactivation for this entry?
-        // Only meaningful when `deactivate_on_key` is set.
-        let causes_deactivation = cfg.deactivate_on_key
-            && match action {
-                // The repeated keycode is unknown here; treat as unclassifiable
-                // so a repeated mouse key is not misclassified as non-mouse.
-                Action::Key(KeyCode::Hid(HidKeyCode::Again)) => false,
-                Action::Key(kc) => match kc {
-                    KeyCode::Hid(hid) if hid.is_mouse_key() => false,
-                    _ => !cfg.extra_mouse_keys.contains(&kc),
-                },
-                Action::KeyWithModifier(hid, _) | Action::OneShotKey(hid) => {
-                    if hid.is_mouse_key() {
-                        false
-                    } else {
-                        !cfg.extra_mouse_keys.contains(&KeyCode::Hid(hid))
+        let mut causes_deactivation = false;
+        let mut extend_timeout = None;
+        with_config(entries[i].config_idx, &mut |cfg| {
+            // Classify: does this key press cause deactivation for this entry?
+            // Only meaningful when `deactivate_on_key` is set.
+            causes_deactivation = cfg.deactivate_on_key
+                && match action {
+                    // The repeated keycode is unknown here; treat as unclassifiable
+                    // so a repeated mouse key is not misclassified as non-mouse.
+                    Action::Key(KeyCode::Hid(HidKeyCode::Again)) => false,
+                    Action::Key(kc) => match kc {
+                        KeyCode::Hid(hid) if hid.is_mouse_key() => false,
+                        _ => !cfg.extra_mouse_keys.contains(&kc),
+                    },
+                    Action::KeyWithModifier(hid, _) | Action::OneShotKey(hid) => {
+                        if hid.is_mouse_key() {
+                            false
+                        } else {
+                            !cfg.extra_mouse_keys.contains(&KeyCode::Hid(hid))
+                        }
                     }
-                }
-                // A modifier-only action (e.g. MT hold) deactivates unless every
-                // contained modifier is covered by a modifier keycode listed in
-                // `extra_mouse_keys` — mirroring how plain modifier keys behave.
-                Action::Modifier(modifiers) => {
-                    let covered = cfg
-                        .extra_mouse_keys
-                        .iter()
-                        .fold(ModifierCombination::new(), |acc, kc| match kc {
-                            KeyCode::Hid(hid) => acc | hid.to_hid_modifiers(),
-                            _ => acc,
-                        });
-                    (modifiers & !covered).into_bits() != 0
-                }
-                // Unclassifiable (layer switches, macros, Again/Repeat, GraveEscape, ...):
-                // leave the layer intact; the timeout path handles it.
-                _ => false,
-            };
+                    // A modifier-only action (e.g. MT hold) deactivates unless every
+                    // contained modifier is covered by a modifier keycode listed in
+                    // `extra_mouse_keys` — mirroring how plain modifier keys behave.
+                    Action::Modifier(modifiers) => {
+                        let covered = cfg
+                            .extra_mouse_keys
+                            .iter()
+                            .fold(ModifierCombination::new(), |acc, kc| match kc {
+                                KeyCode::Hid(hid) => acc | hid.to_hid_modifiers(),
+                                _ => acc,
+                            });
+                        (modifiers & !covered).into_bits() != 0
+                    }
+                    // Unclassifiable (layer switches, macros, Again/Repeat, GraveEscape, ...):
+                    // leave the layer intact; the timeout path handles it.
+                    _ => false,
+                };
+            if !causes_deactivation && cfg.reset_timeout_on_key {
+                extend_timeout = Some(cfg.timeout);
+            }
+        });
         if causes_deactivation {
             entries[i].self_activated = false;
             entries[i].deadline = None;
             entries[i].overlap_warned = false;
-            let layer = entries[i].config.target_layer;
+            let layer = entries[i].target_layer;
             if !layer_still_held(entries, layer) {
                 let _ = released.push(layer);
             }
-        } else if cfg.reset_timeout_on_key {
-            let timeout = cfg.timeout;
+        } else if let Some(timeout) = extend_timeout {
             extend_deadline(&mut entries[i], now, timeout);
         }
     }
@@ -444,9 +472,78 @@ mod tests {
         }
     }
 
-    fn entry(device_id: Option<u8>) -> EntryState {
-        EntryState {
-            config: EntryConfig {
+    #[derive(Clone)]
+    struct TestEntry {
+        config: AutoMouseLayerConfig,
+        self_activated: bool,
+        deadline: Option<Instant>,
+        overlap_warned: bool,
+    }
+
+    fn to_states(entries: &[TestEntry]) -> heapless::Vec<EntryState, 8> {
+        entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| EntryState {
+                config_idx: i as u8,
+                target_layer: e.config.target_layer,
+                self_activated: e.self_activated,
+                deadline: e.deadline,
+                overlap_warned: e.overlap_warned,
+            })
+            .collect()
+    }
+
+    fn sync_from_states(entries: &mut [TestEntry], states: &[EntryState]) {
+        for (e, s) in entries.iter_mut().zip(states.iter()) {
+            e.self_activated = s.self_activated;
+            e.deadline = s.deadline;
+            e.overlap_warned = s.overlap_warned;
+        }
+    }
+
+    fn match_entry(entries: &[TestEntry], device_id: u8) -> Option<usize> {
+        let states = to_states(entries);
+        super::match_entry(&states, device_id, |idx| entries[idx as usize].config.device_id)
+    }
+
+    fn layer_still_held(entries: &[TestEntry], layer: u8) -> bool {
+        let states = to_states(entries);
+        super::layer_still_held(&states, layer)
+    }
+
+    fn layer_shared_with_other(entries: &[TestEntry], idx: usize, layer: u8) -> bool {
+        let states = to_states(entries);
+        super::layer_shared_with_other(&states, idx, layer)
+    }
+
+    fn timeout_step(entries: &mut [TestEntry], now: Instant) -> Vec<u8, MAX_AUTO_MOUSE_LAYERS> {
+        let mut states = to_states(entries);
+        let released = super::timeout_step(&mut states, now);
+        sync_from_states(entries, &states);
+        released
+    }
+
+    fn pointing_step(entries: &mut [TestEntry], idx: usize, now: Instant, activated_by_us: bool) -> PointingOutcome {
+        let mut states = to_states(entries);
+        let timeout = entries[idx].config.timeout;
+        let outcome = super::pointing_step(&mut states, idx, timeout, now, activated_by_us);
+        sync_from_states(entries, &states);
+        outcome
+    }
+
+    fn keypress_step(entries: &mut [TestEntry], action: Action, now: Instant) -> Vec<u8, MAX_AUTO_MOUSE_LAYERS> {
+        let mut states = to_states(entries);
+        let released = super::keypress_step(&mut states, action, now, |idx, f| {
+            f(&entries[idx as usize].config);
+        });
+        sync_from_states(entries, &states);
+        released
+    }
+
+    fn entry(device_id: Option<u8>) -> TestEntry {
+        TestEntry {
+            config: AutoMouseLayerConfig {
                 device_id,
                 target_layer: 0,
                 timeout: embassy_time::Duration::from_millis(100),
@@ -589,7 +686,7 @@ mod tests {
         assert_eq!(match_entry(&entries, 7), None);
     }
 
-    fn active_entry(device_id: Option<u8>, target_layer: u8) -> EntryState {
+    fn active_entry(device_id: Option<u8>, target_layer: u8) -> TestEntry {
         let mut e = entry(device_id);
         e.config.target_layer = target_layer;
         e.self_activated = true;
@@ -637,7 +734,7 @@ mod tests {
         Instant::from_millis(millis)
     }
 
-    fn entry_with_layer(device_id: Option<u8>, target_layer: u8) -> EntryState {
+    fn entry_with_layer(device_id: Option<u8>, target_layer: u8) -> TestEntry {
         let mut e = entry(device_id);
         e.config.target_layer = target_layer;
         e
@@ -799,7 +896,7 @@ mod tests {
 
     // ── deactivate_on_key ────────────────────────────────────────
 
-    fn holding_entry_with_deactivate(target_layer: u8, exceptions: &[KeyCode]) -> EntryState {
+    fn holding_entry_with_deactivate(target_layer: u8, exceptions: &'static [KeyCode]) -> TestEntry {
         let mut e = entry_with_layer(Some(1), target_layer);
         e.config.deactivate_on_key = true;
         e.config.extra_mouse_keys.extend_from_slice(exceptions).unwrap();
@@ -995,7 +1092,7 @@ mod tests {
     #[test]
     fn keypress_step_handles_mixed_opt_in_and_non_opt_in_across_layers() {
         // 4-entry mix: two opt-in on layer 5, one non-opt-in on layer 5, one non-opt-in on layer 6.
-        let mut entries: [EntryState; 4] = [
+        let mut entries: [TestEntry; 4] = [
             holding_entry_with_deactivate(5, &[]),
             holding_entry_with_deactivate(5, &[]),
             entry_with_layer(Some(3), 5),
@@ -1169,7 +1266,7 @@ mod tests {
 
     // ── reset_timeout_on_key ─────────────────────────────────────────────
 
-    fn holding_entry_with_extend(target_layer: u8, timeout_ms: u64) -> EntryState {
+    fn holding_entry_with_extend(target_layer: u8, timeout_ms: u64) -> TestEntry {
         let mut e = entry_with_layer(Some(1), target_layer);
         e.config.reset_timeout_on_key = true;
         e.config.timeout = embassy_time::Duration::from_millis(timeout_ms);
