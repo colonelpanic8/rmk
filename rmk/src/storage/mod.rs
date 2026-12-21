@@ -35,7 +35,9 @@ use sequential_storage::cache::Cache;
 use sequential_storage::cache::key_pointers::ArrayKeyPointers;
 use sequential_storage::cache::page_pointers::ArrayPagePointers;
 use sequential_storage::cache::page_states::CalculatedPageStates;
-use sequential_storage::map::{Key as MapKey, MapConfig, MapStorage, PostcardValue, SerializationError};
+use sequential_storage::map::{
+    Key as MapKey, MapConfig, MapStorage, PostcardValue, SerializationError, Value as MapValue,
+};
 #[cfg(feature = "host")]
 use {
     crate::config::HoldTriggerPositions,
@@ -112,12 +114,12 @@ static FLASH_CHANNEL: Channel<crate::RawMutex, (FlashOperationMessage, Option<u8
 /// so only one request waits on `REPLY` at a time.
 static REQUEST_ID: Mutex<crate::RawMutex, u8> = Mutex::new(0);
 /// Storage's reply of a request, `(request id, reply)`.
-static REPLY: Signal<crate::RawMutex, (u8, Result<Option<StorageValue>, ()>)> = Signal::new();
+static REPLY: Signal<crate::RawMutex, (u8, Result<Option<ReadValue>, ()>)> = Signal::new();
 
 /// Send `message` to the storage task and wait for its reply.
 /// Not an `async fn`, and no `send` future: either would hold a second copy of `message`.
 #[allow(clippy::manual_async_fn)]
-fn request(mut message: FlashOperationMessage) -> impl Future<Output = Result<Option<StorageValue>, ()>> {
+fn request(mut message: FlashOperationMessage) -> impl Future<Output = Result<Option<ReadValue>, ()>> {
     async move {
         let mut id = REQUEST_ID.lock().await;
         *id = id.wrapping_add(1);
@@ -139,8 +141,10 @@ fn request(mut message: FlashOperationMessage) -> impl Future<Output = Result<Op
 }
 
 /// Write `item`, resolving once it has landed on flash.
-pub(crate) fn store(item: StorageItem) -> impl Future<Output = Result<Option<StorageValue>, ()>> {
-    request(FlashOperationMessage::Store(item))
+/// Uses `FutureExt::map` instead of an `async move` wrapper so the inner
+/// `request` future is not duplicated in the state machine.
+pub(crate) fn store(item: StorageItem) -> impl Future<Output = Result<(), ()>> {
+    futures::FutureExt::map(request(FlashOperationMessage::Store(item)), |result| result.map(|_| ()))
 }
 
 /// Write `item` without waiting for the result.
@@ -148,9 +152,27 @@ pub(crate) fn store_unchecked(item: StorageItem) -> impl Future<Output = ()> {
     FLASH_CHANNEL.send((FlashOperationMessage::Store(item), None))
 }
 
+/// Write `val` by constructing its [`StorageItem`] only when the channel is ready,
+/// so the returned future stores `T` across `.await` instead of a full [`StorageItem`].
+pub(crate) fn store_unchecked_with<T: Clone>(val: T, build: fn(T) -> StorageItem) -> impl Future<Output = ()> {
+    let mut val = Some(val);
+    poll_fn(move |cx| loop {
+        if FLASH_CHANNEL.poll_ready_to_send(cx).is_pending() {
+            return core::task::Poll::Pending;
+        }
+        let next = val.take().expect("polled after completion");
+        match FLASH_CHANNEL.try_send((FlashOperationMessage::Store(build(next.clone())), None)) {
+            Ok(()) => return core::task::Poll::Ready(()),
+            Err(TrySendError::Full(_)) => val = Some(next),
+        }
+    })
+}
+
 /// Read a stored item.
 pub(crate) fn read(key: StorageKey) -> impl Future<Output = Result<Option<StorageValue>, ()>> {
-    request(FlashOperationMessage::Read(key))
+    futures::FutureExt::map(request(FlashOperationMessage::Read(key)), |result| {
+        result.map(|value| value.map(ReadValue::into_storage))
+    })
 }
 
 /// Free slots in the storage task's request queue.
@@ -178,7 +200,7 @@ pub const USER_DATA_MAX_SIZE: usize = 16;
 /// `Err` when `bytes` is longer than [`USER_DATA_MAX_SIZE`].
 pub async fn store_user_data(slot: u8, bytes: &[u8]) -> Result<(), heapless::CapacityError> {
     let data = heapless::Vec::from_slice(bytes)?;
-    store_unchecked(StorageItem::UserData { slot, data }).await;
+    store_unchecked_with((slot, data), |(slot, data)| StorageItem::UserData { slot, data }).await;
     Ok(())
 }
 
@@ -186,8 +208,8 @@ pub async fn store_user_data(slot: u8, bytes: &[u8]) -> Result<(), heapless::Cap
 ///
 /// Answered by the storage task, so it only works once `Storage` is running.
 pub async fn read_user_data(slot: u8) -> Option<heapless::Vec<u8, USER_DATA_MAX_SIZE>> {
-    match read(StorageKey::UserData(slot)).await {
-        Ok(Some(StorageValue::UserData(data))) => Some(data),
+    match request(FlashOperationMessage::Read(StorageKey::UserData(slot))).await {
+        Ok(Some(ReadValue::UserData(data))) => Some(data),
         _ => None,
     }
 }
@@ -917,6 +939,142 @@ impl LightingTableWrite {
     }
 }
 
+/// Wire-compatible proxy for `StorageValue::StorageConfig(u32)` (variant tag 0) so
+/// `Storage::new` does not hold a full `StorageValue` across `.await` points.
+struct SchemaConfigValue(u32);
+
+impl<'a> MapValue<'a> for SchemaConfigValue {
+    fn serialize_into(&self, buffer: &mut [u8]) -> Result<usize, SerializationError> {
+        if buffer.is_empty() {
+            return Err(SerializationError::BufferTooSmall);
+        }
+        buffer[0] = 0;
+        let used = postcard::to_slice(&self.0, &mut buffer[1..])
+            .map(|slice| slice.len())
+            .map_err(SerializationError::from)?;
+        Ok(1 + used)
+    }
+
+    fn deserialize_from(buffer: &'a [u8]) -> Result<(Self, usize), SerializationError> {
+        let (&tag, rest) = buffer.split_first().ok_or(SerializationError::InvalidFormat)?;
+        if tag != 0 {
+            return Err(SerializationError::InvalidFormat);
+        }
+        let (hash, tail): (u32, &[u8]) = postcard::take_from_bytes(rest).map_err(SerializationError::from)?;
+        Ok((Self(hash), buffer.len() - tail.len()))
+    }
+}
+
+/// Pre-encoded storage value bytes so shard writers can store an empty legacy shard
+/// without keeping a full [`StorageValue`] live across `.await` alongside the incoming shard.
+#[cfg(all(feature = "lighting", feature = "rynk"))]
+struct RawValueBytes<const N: usize> {
+    bytes: [u8; N],
+    len: u8,
+}
+
+#[cfg(all(feature = "lighting", feature = "rynk"))]
+impl<const N: usize> RawValueBytes<N> {
+    fn encode(value: &StorageValue) -> Self {
+        let mut bytes = [0u8; N];
+        let len = MapValue::serialize_into(value, &mut bytes).expect("encoded storage value fits") as u8;
+        Self { bytes, len }
+    }
+}
+
+#[cfg(all(feature = "lighting", feature = "rynk"))]
+impl<'a, const N: usize> MapValue<'a> for RawValueBytes<N> {
+    fn serialize_into(&self, buffer: &mut [u8]) -> Result<usize, SerializationError> {
+        let len = usize::from(self.len);
+        if buffer.len() < len {
+            return Err(SerializationError::BufferTooSmall);
+        }
+        buffer[..len].copy_from_slice(&self.bytes[..len]);
+        Ok(len)
+    }
+
+    fn deserialize_from(_buffer: &'a [u8]) -> Result<(Self, usize), SerializationError> {
+        Err(SerializationError::InvalidFormat)
+    }
+}
+
+#[cfg(all(feature = "lighting", feature = "rynk"))]
+#[inline(never)]
+fn empty_v3_conditional_shard_bytes() -> RawValueBytes<4> {
+    RawValueBytes::encode(&StorageValue::LightingRuntimeConditionalSceneShardV3(
+        heapless::Vec::new(),
+    ))
+}
+
+#[cfg(all(feature = "lighting", feature = "rynk"))]
+#[inline(never)]
+fn empty_v4_rule_shard_bytes() -> RawValueBytes<4> {
+    RawValueBytes::encode(&StorageValue::LightingRuleShardV4(heapless::Vec::new()))
+}
+
+/// Subset of [`StorageValue`] that tasks fetch via [`read`], keeping [`REPLY`] small in `.bss`.
+#[derive(Clone, Debug)]
+enum ReadValue {
+    StorageConfig(u32),
+    ConnectionType(ConnectionType),
+    #[cfg(all(feature = "_ble", feature = "split"))]
+    PeerAddress(PeerAddress),
+    #[cfg(feature = "_ble")]
+    BondInfo(ProfileInfo),
+    #[cfg(feature = "_ble")]
+    ActiveBleProfile(u8),
+    #[cfg(feature = "_ble")]
+    BleName(BleName),
+    #[cfg(feature = "_ble")]
+    AutoSwitchTransport(bool),
+    UserData(heapless::Vec<u8, USER_DATA_MAX_SIZE>),
+    #[cfg(feature = "rynk")]
+    LayerMetadata(LayerMetadata),
+}
+
+impl ReadValue {
+    fn try_from_storage(value: StorageValue) -> Option<Self> {
+        match value {
+            StorageValue::StorageConfig(v) => Some(Self::StorageConfig(v)),
+            StorageValue::ConnectionType(v) => Some(Self::ConnectionType(v)),
+            #[cfg(all(feature = "_ble", feature = "split"))]
+            StorageValue::PeerAddress(v) => Some(Self::PeerAddress(v)),
+            #[cfg(feature = "_ble")]
+            StorageValue::BondInfo(v) => Some(Self::BondInfo(v)),
+            #[cfg(feature = "_ble")]
+            StorageValue::ActiveBleProfile(v) => Some(Self::ActiveBleProfile(v)),
+            #[cfg(feature = "_ble")]
+            StorageValue::BleName(v) => Some(Self::BleName(v)),
+            #[cfg(feature = "_ble")]
+            StorageValue::AutoSwitchTransport(v) => Some(Self::AutoSwitchTransport(v)),
+            StorageValue::UserData(v) => Some(Self::UserData(v)),
+            #[cfg(feature = "rynk")]
+            StorageValue::LayerMetadata(v) => Some(Self::LayerMetadata(v)),
+            _ => None,
+        }
+    }
+
+    fn into_storage(self) -> StorageValue {
+        match self {
+            Self::StorageConfig(v) => StorageValue::StorageConfig(v),
+            Self::ConnectionType(v) => StorageValue::ConnectionType(v),
+            #[cfg(all(feature = "_ble", feature = "split"))]
+            Self::PeerAddress(v) => StorageValue::PeerAddress(v),
+            #[cfg(feature = "_ble")]
+            Self::BondInfo(v) => StorageValue::BondInfo(v),
+            #[cfg(feature = "_ble")]
+            Self::ActiveBleProfile(v) => StorageValue::ActiveBleProfile(v),
+            #[cfg(feature = "_ble")]
+            Self::BleName(v) => StorageValue::BleName(v),
+            #[cfg(feature = "_ble")]
+            Self::AutoSwitchTransport(v) => StorageValue::AutoSwitchTransport(v),
+            Self::UserData(v) => StorageValue::UserData(v),
+            #[cfg(feature = "rynk")]
+            Self::LayerMetadata(v) => StorageValue::LayerMetadata(v),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(crate) struct BehaviorConfig {
@@ -1050,12 +1208,21 @@ pub(crate) const SCHEMA_HASH: u32 = {
     hash
 };
 
+const STORAGE_PAGE_POINTERS: usize = 16;
+#[cfg(feature = "host")]
+const STORAGE_KEY_POINTERS: usize = 16;
+#[cfg(not(feature = "host"))]
+const STORAGE_KEY_POINTERS: usize = 8;
+
+type StorageCache = Cache<
+    CalculatedPageStates,
+    ArrayPagePointers<STORAGE_PAGE_POINTERS>,
+    ArrayKeyPointers<StorageKey, STORAGE_KEY_POINTERS>,
+    StorageKey,
+>;
+
 pub struct Storage<F: AsyncNorFlash> {
-    pub(crate) flash: MapStorage<
-        StorageKey,
-        F,
-        Cache<CalculatedPageStates, ArrayPagePointers<32>, ArrayKeyPointers<StorageKey, 32>, StorageKey>,
-    >,
+    pub(crate) flash: MapStorage<StorageKey, F, StorageCache>,
     pub(crate) buffer: [u8; BUFFER_SIZE],
     #[cfg(feature = "host")]
     pub(crate) clear_layout: bool,
@@ -1067,6 +1234,19 @@ impl<F: AsyncNorFlash> Storage<F> {
             .fetch_item(&mut self.buffer, &key)
             .await
             .map_err(|e| print_storage_error::<F>(e))
+    }
+
+    async fn fetch_read_value(&mut self, key: StorageKey) -> Result<Option<ReadValue>, ()> {
+        match self.fetch(key).await? {
+            None => Ok(None),
+            Some(value) => match ReadValue::try_from_storage(value) {
+                Some(v) => Ok(Some(v)),
+                None => {
+                    error!("storage::read does not support key {:?}", key);
+                    Err(())
+                }
+            },
+        }
     }
 
     // Like `store`: split first so the future holds the pair, not the pair and `item`.
@@ -1121,17 +1301,26 @@ impl<F: AsyncNorFlash> Storage<F> {
                 ArrayKeyPointers::new(),
             )
         };
-        let mut storage = Self {
-            flash: MapStorage::new(flash, MapConfig::new(storage_range.clone()), cache()),
-            buffer: [0; BUFFER_SIZE],
-            #[cfg(feature = "host")]
-            clear_layout: false,
-        };
+        // Keep either `MapStorage<..., F, ...>` or the raw `F` in one enum slot so
+        // `Storage::new`'s future never stores two copies of `F` across `erase().await`.
+        #[allow(clippy::large_enum_variant)]
+        enum FlashSlot<F: AsyncNorFlash> {
+            Map(MapStorage<StorageKey, F, StorageCache>),
+            Raw(F),
+            Empty,
+        }
 
-        let schema_matches = match storage
-            .flash
-            .fetch_item(&mut storage.buffer, &StorageKey::StorageConfig)
-            .await
+        let mut buffer = [0; BUFFER_SIZE];
+        let mut slot = FlashSlot::Map(MapStorage::new(flash, MapConfig::new(storage_range.clone()), cache()));
+        #[cfg(feature = "host")]
+        let mut clear_layout = false;
+
+        let schema_matches = match match &mut slot {
+            FlashSlot::Map(map) => map
+                .fetch_item::<SchemaConfigValue>(&mut buffer, &StorageKey::StorageConfig)
+                .await,
+            _ => unreachable!(),
+        }
         {
             Ok(Some(StorageValue::StorageConfig(schema_hash))) => schema_hash == SCHEMA_HASH,
             // A failed read says nothing about the schema, so it must not erase valid data.
@@ -1145,20 +1334,41 @@ impl<F: AsyncNorFlash> Storage<F> {
             debug!("Clearing storage!");
             // An erase never invalidates the cache the probing `fetch` filled, so rebuild the map
             // with a fresh one. Nothing else is written back: reads now miss and the RAM defaults stand.
-            let (mut raw, _) = storage.flash.destroy();
-            let _ = raw.erase(storage_range.start, storage_range.end).await;
-            storage.flash = MapStorage::new(raw, MapConfig::new(storage_range), cache());
-            let _ = storage.put(StorageItem::StorageConfig(SCHEMA_HASH)).await;
+            let FlashSlot::Map(map) = core::mem::replace(&mut slot, FlashSlot::Empty) else {
+                unreachable!();
+            };
+            let (raw, _) = map.destroy();
+            slot = FlashSlot::Raw(raw);
+            if let FlashSlot::Raw(raw) = &mut slot {
+                let _ = raw.erase(storage_range.start, storage_range.end).await;
+            }
+            let FlashSlot::Raw(raw) = core::mem::replace(&mut slot, FlashSlot::Empty) else {
+                unreachable!();
+            };
+            slot = FlashSlot::Map(MapStorage::new(raw, MapConfig::new(storage_range), cache()));
+            if let FlashSlot::Map(map) = &mut slot {
+                let _ = map
+                    .store_item(&mut buffer, &StorageKey::StorageConfig, &SchemaConfigValue(SCHEMA_HASH))
+                    .await;
+            }
             // The erase already handed the compiled-in layout the win: reads miss and the RAM
             // defaults stand, so there is nothing for `clear_layout` to overwrite.
         } else {
             #[cfg(feature = "host")]
             {
-                storage.clear_layout = storage_config.clear_layout;
+                clear_layout = storage_config.clear_layout;
             }
         }
 
-        storage
+        let FlashSlot::Map(flash) = slot else {
+            unreachable!();
+        };
+        Self {
+            flash,
+            buffer,
+            #[cfg(feature = "host")]
+            clear_layout,
+        }
     }
 
     /// Overwrite every item the layout owns with the compiled-in defaults, so a value a host
@@ -1873,7 +2083,7 @@ impl<F: AsyncNorFlash> crate::core_traits::Runnable for Storage<F> {
                 FlashOperationMessage::Store(item) => {
                     self.put(item).await.map(|_| None).map_err(print_storage_error::<F>)
                 }
-                FlashOperationMessage::Read(key) => self.fetch(key).await,
+                FlashOperationMessage::Read(key) => self.fetch_read_value(key).await,
                 FlashOperationMessage::Reset => {
                     let _ = self.flash.erase_all().await;
                     reboot_keyboard();
@@ -2151,7 +2361,34 @@ mod tests {
         };
         assert!(write.as_mut().poll(&mut cx).is_pending());
         REPLY.signal((id, Ok(None)));
-        assert!(matches!(write.as_mut().poll(&mut cx), Poll::Ready(Ok(None))));
+        assert!(matches!(write.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+    }
+
+    #[test]
+    fn store_unchecked_with_waits_for_channel_space_without_holding_storage_item() {
+        let mut cx = Context::from_waker(Waker::noop());
+        crate::test_support::clear_flash_channel();
+        for i in 0..crate::FLASH_CHANNEL_SIZE {
+            FLASH_CHANNEL
+                .try_send((FlashOperationMessage::Store(StorageItem::DefaultLayer(i as u8)), None))
+                .unwrap();
+        }
+
+        let mut fut = pin!(store_unchecked_with(9, StorageItem::DefaultLayer));
+        assert!(core::mem::size_of_val(&*fut) < core::mem::size_of::<StorageItem>());
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+
+        let _ = FLASH_CHANNEL.try_receive().unwrap();
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(())));
+
+        let mut last = None;
+        while let Ok((msg, _)) = FLASH_CHANNEL.try_receive() {
+            last = Some(msg);
+        }
+        assert!(matches!(
+            last,
+            Some(FlashOperationMessage::Store(StorageItem::DefaultLayer(9)))
+        ));
     }
 
     // Boxed: the flash part is 16 KB by value and the `new` future copies it several times.
@@ -2287,6 +2524,23 @@ mod tests {
                 matches!(reopened.fetch(StorageKey::LayerMetadata(2)).await, Ok(Some(StorageValue::LayerMetadata(actual))) if actual == metadata)
             );
         });
+    }
+
+    #[test]
+    fn schema_config_value_matches_storage_value_encoding() {
+        for hash in [0u32, 1, 0x7f, 0x80, SCHEMA_HASH, u32::MAX] {
+            let mut expected = [0u8; 16];
+            let expected_len =
+                MapValue::serialize_into(&StorageValue::StorageConfig(hash), &mut expected).unwrap();
+
+            let mut actual = [0u8; 16];
+            let actual_len = MapValue::serialize_into(&SchemaConfigValue(hash), &mut actual).unwrap();
+            assert_eq!(&actual[..actual_len], &expected[..expected_len]);
+
+            let (decoded, consumed) = SchemaConfigValue::deserialize_from(&expected[..expected_len]).unwrap();
+            assert_eq!(consumed, expected_len);
+            assert_eq!(decoded.0, hash);
+        }
     }
 
     #[test]

@@ -539,8 +539,11 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                     with_feature("_ble"): _ = clear_peer_sub.next_event().fuse() => {
                         #[cfg(feature = "storage")]
                         {
-                            use {crate::split::ble::PeerAddress, crate::storage::{StorageItem, store_unchecked}};
-                            store_unchecked(StorageItem::PeerAddress(PeerAddress::new(self.id as u8, false, [0; 6]))).await;
+                            use {crate::split::ble::PeerAddress, crate::storage::{StorageItem, store_unchecked_with}};
+                            store_unchecked_with(self.id as u8, |id| {
+                                StorageItem::PeerAddress(PeerAddress::new(id, false, [0; 6]))
+                            })
+                            .await;
                         }
                         SplitMessage::ClearPeer
                     },
