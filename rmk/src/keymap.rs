@@ -89,6 +89,27 @@ impl<const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_ENCOD
             macros_stored: false,
         }
     }
+
+    /// Initialize `KeymapData` in place from borrowed/static keymap and encoder tables,
+    /// avoiding multi-kilobyte by-value temporaries on the boot stack.
+    #[inline(never)]
+    pub fn init_in_place<'a>(
+        slot: &'a mut core::mem::MaybeUninit<Self>,
+        keymap: &[[[KeyAction; COL]; ROW]; NUM_LAYER],
+        encoder_map: &[[EncoderAction; NUM_ENCODER]; NUM_LAYER],
+    ) -> &'a mut Self {
+        let ptr = slot.as_mut_ptr();
+        // SAFETY: `write_bytes(0, 1)` validly zero-initializes `layer_state`, `layer_cache`,
+        // `encoder_layer_cache`, zero-sized `touch_map`/`touch_layer_cache`, `layout_option`,
+        // and (under `host`) `macros`/`macros_stored`; `keymap` and `encoder_map` are then
+        // copied directly into place before `assume_init_mut()`.
+        unsafe {
+            ptr.write_bytes(0, 1);
+            core::ptr::addr_of_mut!((*ptr).keymap).copy_from_nonoverlapping(keymap, 1);
+            core::ptr::addr_of_mut!((*ptr).encoder_map).copy_from_nonoverlapping(encoder_map, 1);
+            slot.assume_init_mut()
+        }
+    }
 }
 
 impl<const ROW: usize, const COL: usize, const NUM_LAYER: usize, const NUM_ENCODER: usize>
@@ -1262,5 +1283,27 @@ mod test {
             crate::split::current_layer_state(),
             crate::split::SplitLayerState::new(1, 1, 0b010)
         );
+    }
+
+    #[test]
+    fn init_in_place_matches_new_with_encoder() {
+        use crate::keymap::KeymapData;
+
+        let keys = [[[k!(A), k!(B)]], [[k!(C), k!(D)]]];
+        let encoders = [[crate::encoder!(k!(E), k!(F))], [crate::encoder!(k!(G), k!(H))]];
+        let mut slot = core::mem::MaybeUninit::uninit();
+        let in_place = KeymapData::init_in_place(&mut slot, &keys, &encoders);
+        let direct = KeymapData::new_with_encoder(keys, encoders);
+        assert_eq!(in_place.keymap, direct.keymap);
+        assert_eq!(in_place.encoder_map, direct.encoder_map);
+        assert_eq!(in_place.layer_state, direct.layer_state);
+        assert_eq!(in_place.layer_cache, direct.layer_cache);
+        assert_eq!(in_place.encoder_layer_cache, direct.encoder_layer_cache);
+        assert_eq!(in_place.layout_option, direct.layout_option);
+
+        let empty_encoders: [[rmk_types::action::EncoderAction; 0]; 2] = [[], []];
+        let mut slot0 = core::mem::MaybeUninit::uninit();
+        let in_place0 = KeymapData::init_in_place(&mut slot0, &keys, &empty_encoders);
+        assert_eq!(in_place0.keymap, keys);
     }
 }
