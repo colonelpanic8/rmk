@@ -1900,7 +1900,10 @@ impl<'a> Keyboard<'a> {
 
         // Movement and wheel repeats are paced by the repeat interval; button events go out at once.
         if let MouseAction::SendReport = action {
-            self.send_report(Report::MouseReport(self.mouse.get_report())).await;
+            let scale = self.keymap.mouse_layer_scale();
+            let mut report = self.mouse.scale_report(self.mouse.get_report(), scale);
+            report.buttons |= crate::input_device::pointing::device_held_buttons();
+            self.send_report(Report::MouseReport(report)).await;
             yield_now().await;
         }
     }
