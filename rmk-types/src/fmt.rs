@@ -89,6 +89,49 @@ macro_rules! bitfield_named_serde {
     };
 }
 
+/// Implements `|`, `&`, `!`, `|=` and `&=` for a `#[bitfield]` type by applying
+/// the operator to its packed bits.
+#[macro_export]
+macro_rules! bitfield_ops {
+    ($bitfield:ident) => {
+        impl ::core::ops::BitOr for $bitfield {
+            type Output = Self;
+
+            fn bitor(self, rhs: Self) -> Self::Output {
+                Self::from_bits(self.into_bits() | rhs.into_bits())
+            }
+        }
+
+        impl ::core::ops::BitAnd for $bitfield {
+            type Output = Self;
+
+            fn bitand(self, rhs: Self) -> Self::Output {
+                Self::from_bits(self.into_bits() & rhs.into_bits())
+            }
+        }
+
+        impl ::core::ops::Not for $bitfield {
+            type Output = Self;
+
+            fn not(self) -> Self::Output {
+                Self::from_bits(!self.into_bits())
+            }
+        }
+
+        impl ::core::ops::BitOrAssign for $bitfield {
+            fn bitor_assign(&mut self, rhs: Self) {
+                *self = *self | rhs;
+            }
+        }
+
+        impl ::core::ops::BitAndAssign for $bitfield {
+            fn bitand_assign(&mut self, rhs: Self) {
+                *self = *self & rhs;
+            }
+        }
+    };
+}
+
 /// Gives a type the wasm ABI to be returned to JS as an object, keeping its own name
 /// in the generated `.d.ts` — so a `#[wasm_bindgen]` fn returning it needs no
 /// `unchecked_return_type`.
