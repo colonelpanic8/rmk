@@ -11,10 +11,10 @@ use rmk_types::protocol::rynk::{
 
 use super::super::RynkService;
 use super::bulk::{bulk_page, take_bulk, take_element};
-use super::{Handle, HandleBulk};
+use super::{Handle, HandleBulk, HandleSync};
 
-impl Handle<GetCombo> for RynkService<'_> {
-    async fn handle(&self, idx: u8) -> Result<ComboConfig, RynkError> {
+impl HandleSync<GetCombo> for RynkService<'_> {
+    fn handle_sync(&self, idx: u8) -> Result<ComboConfig, RynkError> {
         // Empty in-range slots return the empty config; OOR is an error.
         self.ctx.with_combos(|combos| {
             if (idx as usize) >= combos.len() {
