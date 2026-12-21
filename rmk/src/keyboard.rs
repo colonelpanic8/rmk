@@ -1895,8 +1895,9 @@ impl<'a> Keyboard<'a> {
             self.mouse.process(key, event, &config)
         };
 
-        // Sync button state to keymap for conditional layer / fork consumers
-        self.keymap.set_mouse_buttons(self.mouse.report.buttons);
+        // Speed keys change without producing a mouse report.
+        self.keymap
+            .set_mouse_state(self.mouse.report.buttons, self.mouse.pointing_speed_quarters());
 
         // Movement and wheel repeats are paced by the repeat interval; button events go out at once.
         if let MouseAction::SendReport = action {
@@ -1919,7 +1920,6 @@ impl<'a> Keyboard<'a> {
         if let Some(report) = report {
             let scale = self.keymap.mouse_layer_scale();
             let mut report = self.mouse.scale_report(report, scale);
-            self.keymap.set_mouse_buttons(self.mouse.report.buttons);
             report.buttons |= crate::input_device::pointing::device_held_buttons();
             self.send_report(Report::MouseReport(report)).await;
             yield_now().await;
