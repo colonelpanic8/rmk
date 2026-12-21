@@ -358,19 +358,30 @@ impl<'a> RynkService<'a> {
     /// parameters so the match state machine is monomorphized once across all
     /// transports.
     #[inline(never)]
-    async fn dispatch_request(&self, locker: &HostLock<'_>, msg: &mut RynkMessage<'_>) -> Result<(), RynkError> {
+    async fn dispatch_request(
+        &self,
+        #[cfg_attr(not(feature = "lighting"), allow(unused_variables))] session: &RynkSession,
+        msg: &mut RynkMessage<'_>,
+    ) -> Result<(), RynkError> {
         let cmd = msg.header().cmd;
         match cmd {
-            _ if self.requires_unlock(cmd) && !locker.is_unlocked() => Err(RynkError::Locked),
+            _ if Self::requires_maintenance_mode(cmd) && !crate::state::maintenance_mode_enabled() => {
+                Err(RynkError::NotReady)
+            }
             Cmd::GetVersion => serve_sync::<command::GetVersion, _>(self, msg),
             Cmd::GetCapabilities => serve_sync::<command::GetCapabilities, _>(self, msg),
             Cmd::Reboot => serve_sync::<command::Reboot, _>(self, msg),
             Cmd::BootloaderJump => serve_sync::<command::BootloaderJump, _>(self, msg),
             Cmd::StorageReset => serve::<command::StorageReset, _>(self, msg).await,
-            Cmd::GetLockStatus => serve_sync::<command::GetLockStatus, _>(locker, msg),
-            Cmd::UnlockPoll => serve_sync::<command::UnlockPoll, _>(locker, msg),
-            Cmd::Lock => serve_sync::<command::Lock, _>(locker, msg),
+            Cmd::GetLockStatus => serve_sync::<command::GetLockStatus, _>(self, msg),
+            Cmd::UnlockPoll => serve_sync::<command::UnlockPoll, _>(self, msg),
+            Cmd::Lock => serve_sync::<command::Lock, _>(self, msg),
             Cmd::GetDeviceInfo => serve_sync::<command::GetDeviceInfo, _>(self, msg),
+            Cmd::GetBuildInfo => serve_sync::<command::GetBuildInfo, _>(self, msg),
+            Cmd::PeripheralBootloaderJump => serve_sync::<command::PeripheralBootloaderJump, _>(self, msg),
+            Cmd::GetMaintenanceMode => serve_sync::<command::GetMaintenanceMode, _>(self, msg),
+            Cmd::GetDeviceDataDescriptor => serve_sync::<command::GetDeviceDataDescriptor, _>(self, msg),
+            Cmd::GetDeviceDataRecord => serve_sync::<command::GetDeviceDataRecord, _>(self, msg),
 
             Cmd::GetKeyAction => serve_sync::<command::GetKeyAction, _>(self, msg),
             Cmd::SetKeyAction => serve::<command::SetKeyAction, _>(self, msg).await,
@@ -380,6 +391,8 @@ impl<'a> RynkService<'a> {
             Cmd::SetEncoderAction => serve::<command::SetEncoderAction, _>(self, msg).await,
             Cmd::GetKeymapBulk => serve_bulk::<command::GetKeymapBulk, _>(self, msg).await,
             Cmd::SetKeymapBulk => serve_bulk::<command::SetKeymapBulk, _>(self, msg).await,
+            Cmd::GetLayerMetadata => serve::<command::GetLayerMetadata, _>(self, msg).await,
+            Cmd::SetLayerMetadata => serve::<command::SetLayerMetadata, _>(self, msg).await,
 
             Cmd::GetMacro => serve_sync::<command::GetMacro, _>(self, msg),
             Cmd::SetMacro => serve_bulk::<command::SetMacro, _>(self, msg).await,
@@ -388,16 +401,38 @@ impl<'a> RynkService<'a> {
             Cmd::SetCombo => serve::<command::SetCombo, _>(self, msg).await,
             Cmd::GetComboBulk => serve_bulk::<command::GetComboBulk, _>(self, msg).await,
             Cmd::SetComboBulk => serve_bulk::<command::SetComboBulk, _>(self, msg).await,
+            Cmd::GetComboDefinition => serve_sync::<command::GetComboDefinition, _>(self, msg),
+            Cmd::SetComboDefinition => serve::<command::SetComboDefinition, _>(self, msg).await,
+            Cmd::GetComboDefinitionBulk => serve_bulk::<command::GetComboDefinitionBulk, _>(self, msg).await,
+            Cmd::SetComboDefinitionBulk => serve_bulk::<command::SetComboDefinitionBulk, _>(self, msg).await,
             Cmd::GetMorse => serve_sync::<command::GetMorse, _>(self, msg),
             Cmd::SetMorse => serve::<command::SetMorse, _>(self, msg).await,
             Cmd::GetMorseBulk => serve_bulk::<command::GetMorseBulk, _>(self, msg).await,
             Cmd::SetMorseBulk => serve_bulk::<command::SetMorseBulk, _>(self, msg).await,
+            Cmd::GetMorseHoldTriggerPositions => serve_sync::<command::GetMorseHoldTriggerPositions, _>(self, msg),
+            Cmd::SetMorseHoldTriggerPositions => serve::<command::SetMorseHoldTriggerPositions, _>(self, msg).await,
+            Cmd::GetMorseProfileCount => serve_sync::<command::GetMorseProfileCount, _>(self, msg),
+            Cmd::GetMorseProfile => serve_sync::<command::GetMorseProfile, _>(self, msg),
+            Cmd::SetMorseProfile => serve::<command::SetMorseProfile, _>(self, msg).await,
+            Cmd::GetMorseProfileBulk => serve_bulk::<command::GetMorseProfileBulk, _>(self, msg).await,
+            Cmd::SetMorseProfileBulk => serve_bulk::<command::SetMorseProfileBulk, _>(self, msg).await,
+            Cmd::GetMorseProfileState => serve_sync::<command::GetMorseProfileState, _>(self, msg),
+            Cmd::SetMorseProfileEntry => serve::<command::SetMorseProfileEntry, _>(self, msg).await,
+            Cmd::DeleteMorseProfile => serve::<command::DeleteMorseProfile, _>(self, msg).await,
 
             Cmd::GetFork => serve_sync::<command::GetFork, _>(self, msg),
             Cmd::SetFork => serve::<command::SetFork, _>(self, msg).await,
 
             Cmd::GetBehaviorConfig => serve_sync::<command::GetBehaviorConfig, _>(self, msg),
             Cmd::SetBehaviorConfig => serve::<command::SetBehaviorConfig, _>(self, msg).await,
+            Cmd::GetBehaviorOptions => serve_sync::<command::GetBehaviorOptions, _>(self, msg),
+            Cmd::SetBehaviorOptions => serve::<command::SetBehaviorOptions, _>(self, msg).await,
+            Cmd::GetAutoMouseLayerConfigs => serve_sync::<command::GetAutoMouseLayerConfigs, _>(self, msg),
+            Cmd::SetAutoMouseLayerConfigs => serve::<command::SetAutoMouseLayerConfigs, _>(self, msg).await,
+
+            Cmd::GetPointingConfig => serve_sync::<command::GetPointingConfig, _>(self, msg),
+            Cmd::SetPointingConfig => serve_bulk::<command::SetPointingConfig, _>(self, msg).await,
+            Cmd::GetPointingCapabilities => serve_sync::<command::GetPointingCapabilities, _>(self, msg),
 
             Cmd::GetConnectionType => serve_sync::<command::GetConnectionType, _>(self, msg),
             Cmd::GetConnectionStatus => serve_sync::<command::GetConnectionStatus, _>(self, msg),
@@ -407,6 +442,24 @@ impl<'a> RynkService<'a> {
             Cmd::ClearBleProfile => serve_sync::<command::ClearBleProfile, _>(self, msg),
             #[cfg(feature = "_ble")]
             Cmd::DisconnectBleProfile => serve_sync::<command::DisconnectBleProfile, _>(self, msg),
+            #[cfg(all(feature = "_ble", feature = "split"))]
+            Cmd::GetSplitCentralLatency => serve_sync::<command::GetSplitCentralLatency, _>(self, msg),
+            #[cfg(all(feature = "_ble", feature = "split"))]
+            Cmd::SetSplitCentralLatency => serve_sync::<command::SetSplitCentralLatency, _>(self, msg),
+            #[cfg(feature = "_ble")]
+            Cmd::GetBleName => serve_sync::<command::GetBleName, _>(self, msg),
+            #[cfg(feature = "_ble")]
+            Cmd::SetBleName => serve::<command::SetBleName, _>(self, msg).await,
+            #[cfg(feature = "split")]
+            Cmd::GetSplitTransport => serve_sync::<command::GetSplitTransport, _>(self, msg),
+            #[cfg(feature = "split")]
+            Cmd::SetSplitTransportForce => serve_sync::<command::SetSplitTransportForce, _>(self, msg),
+            #[cfg(feature = "_ble")]
+            Cmd::ClearAllBleProfiles => serve_sync::<command::ClearAllBleProfiles, _>(self, msg),
+            #[cfg(feature = "_ble")]
+            Cmd::GetAutoSwitchTransport => serve_sync::<command::GetAutoSwitchTransport, _>(self, msg),
+            #[cfg(feature = "_ble")]
+            Cmd::SetAutoSwitchTransport => serve::<command::SetAutoSwitchTransport, _>(self, msg).await,
 
             Cmd::GetCurrentLayer => serve_sync::<command::GetCurrentLayer, _>(self, msg),
             Cmd::GetMatrixState => serve_sync::<command::GetMatrixState, _>(self, msg),
@@ -416,8 +469,191 @@ impl<'a> RynkService<'a> {
             Cmd::GetWpm => serve_sync::<command::GetWpm, _>(self, msg),
             Cmd::GetSleepState => serve_sync::<command::GetSleepState, _>(self, msg),
             Cmd::GetLedIndicator => serve_sync::<command::GetLedIndicator, _>(self, msg),
+            Cmd::GetLayerState => serve_sync::<command::GetLayerState, _>(self, msg),
+            Cmd::GetModifierState => serve_sync::<command::GetModifierState, _>(self, msg),
 
             Cmd::GetLayout => serve_sync::<command::GetLayout, _>(self, msg),
+
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingCapabilities => serve_sync::<command::GetLightingCapabilities, _>(self, msg),
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingState => serve::<command::GetLightingState, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::SetLightingState => serve::<command::SetLightingState, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingOverlay => serve::<command::GetLightingOverlay, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingKeys => serve_sync::<command::GetLightingKeys, _>(self, msg),
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingPhysicalKeys => serve_sync::<command::GetLightingPhysicalKeys, _>(self, msg),
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingLeds => serve_sync::<command::GetLightingLeds, _>(self, msg),
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingZones => serve_sync::<command::GetLightingZones, _>(self, msg),
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingZoneMemberships => serve_sync::<command::GetLightingZoneMemberships, _>(self, msg),
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingOutputs => serve_sync::<command::GetLightingOutputs, _>(self, msg),
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingRoutes => serve_sync::<command::GetLightingRoutes, _>(self, msg),
+            #[cfg(feature = "lighting")]
+            Cmd::SetLightingOverlay => serve::<command::SetLightingOverlay, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::UnsetLightingOverlay => serve::<command::UnsetLightingOverlay, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::ClearLightingOverlay => serve::<command::ClearLightingOverlay, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::BeginLightingOverlayReplace => handlers::lighting::serve_begin(self, session, msg),
+            #[cfg(feature = "lighting")]
+            Cmd::PutLightingOverlayChunk => handlers::lighting::serve_put(self, session, msg),
+            #[cfg(feature = "lighting")]
+            Cmd::CommitLightingOverlayReplace => handlers::lighting::serve_commit(self, session, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::AbortLightingOverlayReplace => handlers::lighting::serve_abort(self, session, msg),
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingSceneStatus => serve::<command::GetLightingSceneStatus, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingScenes => serve::<command::GetLightingScenes, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingCompiledSceneStatus => serve::<command::GetLightingCompiledSceneStatus, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingCompiledScenes => serve::<command::GetLightingCompiledScenes, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingConditionalSceneStatus => {
+                serve::<command::GetLightingConditionalSceneStatus, _>(self, msg).await
+            }
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingConditionalScenes => serve_sync::<command::GetLightingConditionalScenes, _>(self, msg),
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingOutputMode => serve::<command::GetLightingOutputMode, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingExtension => serve::<command::GetLightingExtension, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingExtensionNames => serve::<command::GetLightingExtensionNames, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::SetLightingExtensionState => serve::<command::SetLightingExtensionState, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingExtensionLayers => serve::<command::GetLightingExtensionLayers, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::SetLightingExtensionLayers => serve::<command::SetLightingExtensionLayers, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingExtensionParams => serve::<command::GetLightingExtensionParams, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::SetLightingExtensionParam => serve::<command::SetLightingExtensionParam, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::SetLightingOutputMode => serve::<command::SetLightingOutputMode, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::SetLightingWakeLayers => serve::<command::SetLightingWakeLayers, _>(self, msg).await,
+            #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
+            Cmd::GetLightingRuntimeConditionalSceneStatus => {
+                serve::<command::GetLightingRuntimeConditionalSceneStatus, _>(self, msg).await
+            }
+            #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
+            Cmd::GetLightingRuntimeConditionalScenes => {
+                serve::<command::GetLightingRuntimeConditionalScenes, _>(self, msg).await
+            }
+            #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
+            Cmd::BeginLightingRuntimeConditionalSceneReplace => {
+                serve::<command::BeginLightingRuntimeConditionalSceneReplace, _>(self, msg).await
+            }
+            #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
+            Cmd::PutLightingRuntimeConditionalSceneChunk => {
+                serve::<command::PutLightingRuntimeConditionalSceneChunk, _>(self, msg).await
+            }
+            #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
+            Cmd::CommitLightingRuntimeConditionalSceneReplace => {
+                serve::<command::CommitLightingRuntimeConditionalSceneReplace, _>(self, msg).await
+            }
+            #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
+            Cmd::AbortLightingRuntimeConditionalSceneReplace => {
+                serve::<command::AbortLightingRuntimeConditionalSceneReplace, _>(self, msg).await
+            }
+            #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
+            Cmd::GetLightingExtendedRuntimeConditionalSceneStatus => {
+                serve::<command::GetLightingExtendedRuntimeConditionalSceneStatus, _>(self, msg).await
+            }
+            #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
+            Cmd::GetLightingAdvancedRuntimeConditionalSceneStatus => {
+                serve::<command::GetLightingAdvancedRuntimeConditionalSceneStatus, _>(self, msg).await
+            }
+            #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
+            Cmd::GetLightingExtendedRuntimeConditionalScenes => {
+                serve::<command::GetLightingExtendedRuntimeConditionalScenes, _>(self, msg).await
+            }
+            #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
+            Cmd::GetLightingAdvancedRuntimeConditionalScenes => {
+                serve::<command::GetLightingAdvancedRuntimeConditionalScenes, _>(self, msg).await
+            }
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingFrame => serve::<command::GetLightingFrame, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingReplicaStatus => serve::<command::GetLightingReplicaStatus, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingRuleStatus => serve::<command::GetLightingRuleStatus, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingRules => serve::<command::GetLightingRules, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::BeginLightingRuleReplace => serve::<command::BeginLightingRuleReplace, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::PutLightingRuleChunk => serve::<command::PutLightingRuleChunk, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::CommitLightingRuleReplace => serve::<command::CommitLightingRuleReplace, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::AbortLightingRuleReplace => serve::<command::AbortLightingRuleReplace, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingProgramStatus => serve_sync::<command::GetLightingProgramStatus, _>(self, msg),
+            #[cfg(feature = "lighting")]
+            Cmd::GetLightingProgramChunk => serve_sync::<command::GetLightingProgramChunk, _>(self, msg),
+            #[cfg(feature = "lighting")]
+            Cmd::PutLightingProgramChunk => serve_sync::<command::PutLightingProgramChunk, _>(self, msg),
+            #[cfg(feature = "lighting")]
+            Cmd::CommitLightingProgram => serve_sync::<command::CommitLightingProgram, _>(self, msg),
+            #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
+            Cmd::BeginLightingExtendedRuntimeConditionalSceneReplace => {
+                serve::<command::BeginLightingExtendedRuntimeConditionalSceneReplace, _>(self, msg).await
+            }
+            #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
+            Cmd::BeginLightingAdvancedRuntimeConditionalSceneReplace => {
+                serve::<command::BeginLightingAdvancedRuntimeConditionalSceneReplace, _>(self, msg).await
+            }
+            #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
+            Cmd::PutLightingExtendedRuntimeConditionalSceneChunk => {
+                serve::<command::PutLightingExtendedRuntimeConditionalSceneChunk, _>(self, msg).await
+            }
+            #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
+            Cmd::PutLightingAdvancedRuntimeConditionalSceneChunk => {
+                serve::<command::PutLightingAdvancedRuntimeConditionalSceneChunk, _>(self, msg).await
+            }
+            #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
+            Cmd::CommitLightingExtendedRuntimeConditionalSceneReplace => {
+                serve::<command::CommitLightingExtendedRuntimeConditionalSceneReplace, _>(self, msg).await
+            }
+            #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
+            Cmd::CommitLightingAdvancedRuntimeConditionalSceneReplace => {
+                serve::<command::CommitLightingAdvancedRuntimeConditionalSceneReplace, _>(self, msg).await
+            }
+            #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
+            Cmd::AbortLightingExtendedRuntimeConditionalSceneReplace => {
+                serve::<command::AbortLightingExtendedRuntimeConditionalSceneReplace, _>(self, msg).await
+            }
+            #[cfg(all(feature = "lighting", feature = "lighting_legacy_conditional_scenes"))]
+            Cmd::AbortLightingAdvancedRuntimeConditionalSceneReplace => {
+                serve::<command::AbortLightingAdvancedRuntimeConditionalSceneReplace, _>(self, msg).await
+            }
+            #[cfg(feature = "lighting")]
+            Cmd::SetLightingSceneCell => serve::<command::SetLightingSceneCell, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::UnsetLightingSceneCell => serve::<command::UnsetLightingSceneCell, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::SetLightingLayerPolicy => serve::<command::SetLightingLayerPolicy, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::BeginLightingSceneReplace => serve::<command::BeginLightingSceneReplace, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::PutLightingSceneChunk => serve::<command::PutLightingSceneChunk, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::CommitLightingSceneReplace => serve::<command::CommitLightingSceneReplace, _>(self, msg).await,
+            #[cfg(feature = "lighting")]
+            Cmd::AbortLightingSceneReplace => serve::<command::AbortLightingSceneReplace, _>(self, msg).await,
 
             _ => Err(RynkError::UnknownCmd),
         }
@@ -426,7 +662,7 @@ impl<'a> RynkService<'a> {
     /// Write one reply. A protocol rejection keeps the session open and returns `false`.
     async fn serve_request<W: Write>(
         &self,
-        #[cfg_attr(not(feature = "lighting"), allow(unused_variables))] session: &RynkSession,
+        session: &RynkSession,
         msg: &mut RynkMessage<'_>,
         tx: &mut W,
     ) -> Result<bool, W::Error> {

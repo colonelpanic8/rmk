@@ -62,8 +62,8 @@ impl HandleBulk<GetComboBulk> for RynkService<'_> {
     }
 }
 
-impl Handle<GetComboDefinition> for RynkService<'_> {
-    async fn handle(&self, idx: u8) -> Result<ComboDefinition, RynkError> {
+impl HandleSync<GetComboDefinition> for RynkService<'_> {
+    fn handle_sync(&self, idx: u8) -> Result<ComboDefinition, RynkError> {
         self.ctx.with_combos(|combos| {
             if (idx as usize) >= combos.len() {
                 return Err(RynkError::Invalid);
