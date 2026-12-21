@@ -357,6 +357,20 @@ impl MouseState {
         (scaled / denominator).clamp(i16::MIN as i32, i16::MAX as i32) as i16
     }
 
+    /// Mouse keys and pointing devices use the fastest held speed key.
+    fn accel_quarters(accel: u8) -> u8 {
+        match accel {
+            0b000 => 4,
+            0b001 => 1,
+            0b010 | 0b011 => 2,
+            _ => 8,
+        }
+    }
+
+    pub(super) fn pointing_speed_quarters(&self) -> u8 {
+        Self::accel_quarters(self.accel)
+    }
+
     /// Two-step speed calculation:
     /// Step 1: acceleration curve based on repeat count
     /// Step 2: accel multiplier (Accel0=0.25x, Accel1=0.5x, Accel2=2.0x, highest wins)
@@ -379,31 +393,8 @@ impl MouseState {
             (min_unit + (unit_range * progress_num / progress_den.max(1))) as u16
         };
 
-        // Step 2: Apply accel multiplier (highest active wins)
-        let multiplied: u16 = if accel & (1 << 2) != 0 {
-            // Accel2: 2.0x
-            base.saturating_mul(2)
-        } else if accel & (1 << 1) != 0 {
-            // Accel1: 0.5x (round up to avoid zero)
-            base.div_ceil(2)
-        } else if accel & (1 << 0) != 0 {
-            // Accel0: 0.25x (round up to avoid zero)
-            base.div_ceil(4)
-        } else {
-            base
-        };
-
-        // Step 3: Clamp to [1, max]
-        let clamped = if max == 0 {
-            1u16
-        } else if multiplied > max as u16 {
-            max as u16
-        } else if multiplied == 0 {
-            1
-        } else {
-            multiplied
-        };
-        clamped as i16
+        let multiplied = (u32::from(base) * u32::from(Self::accel_quarters(accel))).div_ceil(4);
+        multiplied.clamp(1, u32::from(max.max(1))) as i16
     }
 
     /// Calculate mouse movement distance based on current repeat count and acceleration settings
