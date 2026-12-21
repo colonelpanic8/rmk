@@ -3110,6 +3110,7 @@ fn engine_init_in_place_and_setters_match_builders() {
         EmptySource,
         EmptySource,
     );
+    in_place.set_output_brightness(77);
     in_place.set_controls(controls);
     in_place.set_battery_status_provider(&NO_BATTERY_STATUS);
 
@@ -3122,6 +3123,7 @@ fn engine_init_in_place_and_setters_match_builders() {
         EmptySource,
         EmptySource,
     )
+    .with_output_brightness(77)
     .with_controls(controls)
     .with_battery_status_provider(&NO_BATTERY_STATUS);
 

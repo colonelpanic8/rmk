@@ -224,6 +224,11 @@ impl<
         self
     }
 
+    /// In-place equivalent of [`Self::with_output_brightness`].
+    pub fn set_output_brightness(&mut self, level: u8) {
+        self.output_brightness = level;
+    }
+
     pub const fn with_controls(mut self, controls: LightingControls) -> Self {
         self.output_mode = controls.initial_output_mode;
         self.effective_output_enabled = matches!(self.output_mode, OutputMode::AlwaysOn);
