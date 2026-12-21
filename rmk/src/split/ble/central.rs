@@ -98,7 +98,12 @@ static LATENCY_POLICY: BlockingMutex<crate::RawMutex, Cell<LatencyPolicy>> =
         battery: crate::SPLIT_CENTRAL_MAX_LATENCY_BATTERY,
         override_latency: None,
     }));
-static LATENCY_CHANGED: PubSubChannel<crate::RawMutex, (), 1, 8, 1> = PubSubChannel::new();
+/// GATT client notification slots per peripheral connection: one for
+/// `message_to_central`, plus one for `custom_to_central` when enabled.
+const SPLIT_GATT_SLOTS: usize = if cfg!(feature = "custom_message") { 2 } else { 1 };
+
+static LATENCY_CHANGED: PubSubChannel<crate::RawMutex, (), 1, { crate::NUM_SPLIT_PERIPHERALS }, 1> =
+    PubSubChannel::new();
 
 fn externally_powered() -> bool {
     crate::state::current_usb_state() != rmk_types::connection::UsbState::Disabled
@@ -128,10 +133,6 @@ pub fn set_latency_policy(policy: LatencyPolicy) -> Result<(), InvalidLatency> {
 pub(crate) fn power_source_changed() {
     LATENCY_CHANGED.immediate_publisher().publish_immediate(());
 }
-
-/// GATT client notification slots per peripheral connection: one for
-/// `message_to_central`, plus one for `custom_to_central` when enabled.
-const SPLIT_GATT_SLOTS: usize = if cfg!(feature = "custom_message") { 2 } else { 1 };
 
 /// Scan for peripheral addresses, connect them, and hand each connection to
 /// that slot's session; sessions report back on `ended`.
@@ -672,6 +673,8 @@ async fn discover_and_run_manager<C: Controller + ControllerCmdAsync<LeSetPhy>, 
         client,
     };
     #[cfg(not(feature = "custom_message"))]
+    set_peripheral_connected(id, true);
+    #[cfg(not(feature = "custom_message"))]
     PeripheralManager::new(split_ble_driver, id, matrix_config).run().await;
     #[cfg(feature = "custom_message")]
     {
@@ -787,7 +790,7 @@ async fn update_conn_params_on_sleep_change<
     let mut sleep_events = SleepStateEvent::subscriber();
     let mut latency_changes = LATENCY_CHANGED
         .subscriber()
-        .expect("split latency policy supports eight peripheral managers");
+        .expect("split latency policy supports every peripheral manager");
 
     let mut sleeping = crate::state::current_sleep_state();
     if !sleeping {

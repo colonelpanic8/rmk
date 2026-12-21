@@ -27,6 +27,18 @@ use crate::keyboard::macros::Macros;
 #[cfg(feature = "host_lock")]
 use crate::matrix::MatrixState;
 
+/// Borrowed view of an active auto-mouse-layer entry without cloning its key exception list.
+#[derive(Clone, Copy)]
+pub(crate) struct AutoMouseLayerConfigRef<'a> {
+    pub(crate) device_id: Option<u8>,
+    pub(crate) target_layer: u8,
+    pub(crate) timeout: Duration,
+    pub(crate) threshold: u16,
+    pub(crate) deactivate_on_key: bool,
+    pub(crate) extra_mouse_keys: &'a [rmk_types::keycode::KeyCode],
+    pub(crate) reset_timeout_on_key: bool,
+}
+
 /// All allocated data needed to build a [`KeyMap`].
 pub struct KeymapData<
     const ROW: usize,
@@ -637,7 +649,11 @@ impl<'a> KeyMap<'a> {
     }
 
     pub(crate) fn auto_mouse_layer_config_len(&self) -> usize {
-        self.inner.borrow().behavior.auto_mouse_layer.len()
+        let inner = self.inner.borrow();
+        match &inner.behavior.runtime_auto_mouse_layer {
+            Some(configs) => configs.len(),
+            None => inner.behavior.auto_mouse_layer.len(),
+        }
     }
 
     pub(crate) fn with_auto_mouse_layer_config<R>(
@@ -647,13 +663,27 @@ impl<'a> KeyMap<'a> {
     ) -> Option<R> {
         let inner = self.inner.borrow();
         if let Some(configs) = &inner.behavior.runtime_auto_mouse_layer {
-            configs.get(idx).map(|c| f(AutoMouseLayerConfigRef::Runtime(c)))
+            let c = configs.get(idx)?;
+            Some(f(AutoMouseLayerConfigRef {
+                device_id: c.device_id,
+                target_layer: c.target_layer,
+                timeout: Duration::from_millis(c.timeout_ms as u64),
+                threshold: c.threshold.max(1),
+                deactivate_on_key: c.deactivate_on_key,
+                extra_mouse_keys: c.extra_mouse_keys.as_slice(),
+                reset_timeout_on_key: c.reset_timeout_on_key,
+            }))
         } else {
-            inner
-                .behavior
-                .auto_mouse_layer
-                .get(idx)
-                .map(|c| f(AutoMouseLayerConfigRef::Static(c)))
+            let c = inner.behavior.auto_mouse_layer.get(idx)?;
+            Some(f(AutoMouseLayerConfigRef {
+                device_id: c.device_id,
+                target_layer: c.target_layer,
+                timeout: c.timeout,
+                threshold: c.threshold.max(1),
+                deactivate_on_key: c.deactivate_on_key,
+                extra_mouse_keys: c.extra_mouse_keys,
+                reset_timeout_on_key: c.reset_timeout_on_key,
+            }))
         }
     }
 

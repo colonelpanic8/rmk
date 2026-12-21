@@ -29,7 +29,7 @@ use crate::event::{
     ActionEvent, AutoMouseLayerConfigChangeEvent, Axis, AxisValType, EventSubscriber, LayerChangeEvent, PointingEvent,
     SubscribableEvent,
 };
-use crate::keymap::KeyMap;
+use crate::keymap::{AutoMouseLayerConfigRef, KeyMap};
 use crate::processor::Processor;
 
 /// [`Runnable`] for the auto mouse layer task.
@@ -66,7 +66,7 @@ impl<'a, 'k> AutoMouseLayerRunner<'a, 'k> {
     fn load_entries(keymap: &KeyMap<'_>) -> (Vec<EntryState, MAX_AUTO_MOUSE_LAYERS>, bool) {
         let num_layer = keymap.num_layer();
         let count = keymap.auto_mouse_layer_config_len();
-        let mut entries: Vec<EntryState, MAX_AUTO_MOUSE_LAYERS> = Vec::new();
+        let mut entries = Vec::new();
         let mut any_action_event_configured = false;
         for config_idx in 0..count {
             let Some((device_id, target_layer, uses_action_events)) = keymap
@@ -118,11 +118,7 @@ impl<'a, 'k> AutoMouseLayerRunner<'a, 'k> {
         };
         let Some((threshold, timeout)) = self
             .keymap
-            .with_auto_mouse_layer_config(self.entries[idx].config_idx as usize, |c| {
-                // threshold == 0 would short-circuit motion detection — guard against
-                // a misconfigured Rust-API caller bypassing AutoMouseLayerConfig::new.
-                (c.threshold.max(1), c.timeout)
-            })
+            .with_auto_mouse_layer_config(self.entries[idx].config_idx as usize, |c| (c.threshold, c.timeout))
         else {
             return;
         };
@@ -177,8 +173,8 @@ impl<'a, 'k> AutoMouseLayerRunner<'a, 'k> {
     async fn on_auto_mouse_layer_config_change_event(&mut self, _: AutoMouseLayerConfigChangeEvent) {
         let mut released: Vec<u8, MAX_AUTO_MOUSE_LAYERS> = Vec::new();
         for entry in &self.entries {
-            if entry.self_activated && !released.contains(&entry.config.target_layer) {
-                let _ = released.push(entry.config.target_layer);
+            if entry.self_activated && !released.contains(&entry.target_layer) {
+                let _ = released.push(entry.target_layer);
             }
         }
         for layer in released {
@@ -192,11 +188,13 @@ impl<'a, 'k> AutoMouseLayerRunner<'a, 'k> {
     }
 }
 
-/// Per-entry runtime state. Configuration lives in [`KeyMap`] and is queried
-/// by `config_idx` instead of cloned here.
+/// Per-entry runtime state. Static/runtime configuration lives in [`KeyMap`]
+/// and is queried by `config_idx` instead of cloned here.
 #[derive(Clone)]
 struct EntryState {
     config_idx: u8,
+    /// Cached so config reloads can still deactivate the previously-held layer
+    /// after [`KeyMap`] has already switched to the new config list.
     target_layer: u8,
     /// `true` while this entry is holding the layer active. Multiple entries
     /// may hold the same layer simultaneously when they share `target_layer`.
@@ -269,11 +267,7 @@ fn earliest_deadline(entries: &[EntryState]) -> Option<Instant> {
 /// Exact `device_id` match wins; otherwise the first entry with
 /// `device_id == None` is used as a fallback. Returns `None` if the event
 /// matches neither.
-fn match_entry(
-    entries: &[EntryState],
-    device_id: u8,
-    mut entry_device_id: impl FnMut(u8) -> Option<u8>,
-) -> Option<usize> {
+fn match_entry(entries: &[EntryState], device_id: u8, mut entry_device_id: impl FnMut(u8) -> Option<u8>) -> Option<usize> {
     let mut fallback = None;
     for (i, e) in entries.iter().enumerate() {
         match entry_device_id(e.config_idx) {
@@ -351,7 +345,7 @@ fn keypress_step(
     entries: &mut [EntryState],
     action: Action,
     now: Instant,
-    with_config: impl Fn(u8, &mut dyn FnMut(&AutoMouseLayerConfig)),
+    with_config: impl Fn(u8, &mut dyn FnMut(AutoMouseLayerConfigRef<'_>)),
 ) -> Vec<u8, MAX_AUTO_MOUSE_LAYERS> {
     let mut released: Vec<u8, MAX_AUTO_MOUSE_LAYERS> = Vec::new();
     for i in 0..entries.len() {
@@ -473,8 +467,33 @@ mod tests {
     }
 
     #[derive(Clone)]
+    struct TestConfig {
+        device_id: Option<u8>,
+        target_layer: u8,
+        timeout: Duration,
+        threshold: u16,
+        deactivate_on_key: bool,
+        extra_mouse_keys: heapless::Vec<KeyCode, { rmk_types::auto_mouse::MAX_AUTO_MOUSE_LAYER_EXTRA_KEYS }>,
+        reset_timeout_on_key: bool,
+    }
+
+    impl TestConfig {
+        fn as_ref(&self) -> AutoMouseLayerConfigRef<'_> {
+            AutoMouseLayerConfigRef {
+                device_id: self.device_id,
+                target_layer: self.target_layer,
+                timeout: self.timeout,
+                threshold: self.threshold,
+                deactivate_on_key: self.deactivate_on_key,
+                extra_mouse_keys: self.extra_mouse_keys.as_slice(),
+                reset_timeout_on_key: self.reset_timeout_on_key,
+            }
+        }
+    }
+
+    #[derive(Clone)]
     struct TestEntry {
-        config: AutoMouseLayerConfig,
+        config: TestConfig,
         self_activated: bool,
         deadline: Option<Instant>,
         overlap_warned: bool,
@@ -535,7 +554,7 @@ mod tests {
     fn keypress_step(entries: &mut [TestEntry], action: Action, now: Instant) -> Vec<u8, MAX_AUTO_MOUSE_LAYERS> {
         let mut states = to_states(entries);
         let released = super::keypress_step(&mut states, action, now, |idx, f| {
-            f(&entries[idx as usize].config);
+            f(entries[idx as usize].config.as_ref());
         });
         sync_from_states(entries, &states);
         released
@@ -543,7 +562,7 @@ mod tests {
 
     fn entry(device_id: Option<u8>) -> TestEntry {
         TestEntry {
-            config: AutoMouseLayerConfig {
+            config: TestConfig {
                 device_id,
                 target_layer: 0,
                 timeout: embassy_time::Duration::from_millis(100),
@@ -896,7 +915,7 @@ mod tests {
 
     // ── deactivate_on_key ────────────────────────────────────────
 
-    fn holding_entry_with_deactivate(target_layer: u8, exceptions: &'static [KeyCode]) -> TestEntry {
+    fn holding_entry_with_deactivate(target_layer: u8, exceptions: &[KeyCode]) -> TestEntry {
         let mut e = entry_with_layer(Some(1), target_layer);
         e.config.deactivate_on_key = true;
         e.config.extra_mouse_keys.extend_from_slice(exceptions).unwrap();
