@@ -716,7 +716,9 @@ impl<'a> PointingProcessor<'a> {
         self.last_event_at = now;
 
         let previous_device_buttons = self.device_buttons;
-        let device_buttons_changed = event.buttons != previous_device_buttons;
+        let touching = z != 0;
+        let device_buttons_changed = event.buttons != previous_device_buttons
+            || (matches!(self.current_mode, PointingMode::Press(_)) && self.touching != touching);
         self.device_buttons = event.buttons;
         if let PointingMode::Drag(drag_config) = self.current_mode {
             self.drag_latched = drag_latch_after(
@@ -726,7 +728,7 @@ impl<'a> PointingProcessor<'a> {
                 drag_config.toggled_by,
             );
         }
-        self.touching = z != 0;
+        self.touching = touching;
         let owned = match self.current_mode {
             // Presence already delivers the press, and the pad's tap
             // gestures would only replay it as a stray click after liftoff.
@@ -2309,6 +2311,7 @@ mod tests {
         };
         let motion = |x, y| PointingEvent {
             device_id: 0,
+            buttons: 0,
             axes: [rel(Axis::X, x), rel(Axis::Y, y), rel(Axis::Z, 0)],
         };
         let report = || match USB_REPORT_CHANNEL.try_receive().unwrap() {
@@ -2367,6 +2370,26 @@ mod tests {
             assert_eq!(report(), (1, -1, 0, 0));
             keyboard.process_inner(KeyboardEvent::key(0, 1, false)).await;
 
+            for mode in [
+                PointingMode::CursorRemap(Default::default()),
+                PointingMode::Drag(Default::default()),
+            ] {
+                pad.set_pointing_mode(mode);
+                pad.on_pointing_event(motion(4, -4)).await;
+                assert_eq!(report(), (1, -1, 0, 0));
+            }
+            // Even a sub-count movement must deliver a change in finger contact.
+            pad.set_pointing_mode(PointingMode::Press(PressConfig::default()));
+            for contact in [1, 0] {
+                let mut event = motion(1, 0);
+                event.axes[2].value = contact;
+                pad.on_pointing_event(event).await;
+                let Report::MouseReport(m) = USB_REPORT_CHANNEL.try_receive().unwrap() else {
+                    panic!("expected a mouse report");
+                };
+                assert_eq!((m.x, m.y, m.buttons), (0, 0, contact as u8));
+            }
+
             pad.set_pointing_mode(PointingMode::Sniper(SniperConfig::default()));
             pad.on_pointing_event(motion(16, -16)).await;
             assert_eq!(report(), (1, -1, 0, 0));
@@ -2375,6 +2398,7 @@ mod tests {
             assert_eq!(report(), (0, 0, 2, 1));
             pad.on_pointing_event(PointingEvent {
                 device_id: 0,
+                buttons: 0,
                 axes: [rel(Axis::H, 8), rel(Axis::V, -16), rel(Axis::Z, 0)],
             })
             .await;
