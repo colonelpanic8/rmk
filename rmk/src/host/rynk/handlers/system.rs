@@ -86,14 +86,14 @@ impl HandleSync<BootloaderJump> for RynkService<'_> {
     }
 }
 
-impl Handle<PeripheralBootloaderJump> for RynkService<'_> {
-    async fn handle(&self, slot: u8) -> Result<(), RynkError> {
+impl HandleSync<PeripheralBootloaderJump> for RynkService<'_> {
+    fn handle_sync(&self, slot: u8) -> Result<(), RynkError> {
         self.peripheral_bootloader.ok_or(RynkError::Unimplemented)?(slot)
     }
 }
 
-impl Handle<GetMaintenanceMode> for RynkService<'_> {
-    async fn handle(&self, _: ()) -> Result<MaintenanceMode, RynkError> {
+impl HandleSync<GetMaintenanceMode> for RynkService<'_> {
+    fn handle_sync(&self, _: ()) -> Result<MaintenanceMode, RynkError> {
         Ok(MaintenanceMode {
             enabled: crate::state::maintenance_mode_enabled(),
             default_enabled: crate::state::maintenance_mode_default(),
@@ -152,8 +152,8 @@ impl HandleSync<GetDeviceInfo> for RynkService<'_> {
     }
 }
 
-impl Handle<GetDeviceDataDescriptor> for RynkService<'_> {
-    async fn handle(&self, _: ()) -> Result<DeviceDataDescriptor, RynkError> {
+impl HandleSync<GetDeviceDataDescriptor> for RynkService<'_> {
+    fn handle_sync(&self, _: ()) -> Result<DeviceDataDescriptor, RynkError> {
         self.device_data
             .as_ref()
             .map(|(descriptor, _)| descriptor.clone())
@@ -161,8 +161,8 @@ impl Handle<GetDeviceDataDescriptor> for RynkService<'_> {
     }
 }
 
-impl Handle<GetDeviceDataRecord> for RynkService<'_> {
-    async fn handle(&self, index: u8) -> Result<DeviceDataRecord, RynkError> {
+impl HandleSync<GetDeviceDataRecord> for RynkService<'_> {
+    fn handle_sync(&self, index: u8) -> Result<DeviceDataRecord, RynkError> {
         let (descriptor, record) = self.device_data.as_ref().ok_or(RynkError::Unimplemented)?;
         if index >= descriptor.record_count {
             return Err(RynkError::Invalid);
@@ -171,8 +171,8 @@ impl Handle<GetDeviceDataRecord> for RynkService<'_> {
     }
 }
 
-impl Handle<GetBuildInfo> for RynkService<'_> {
-    async fn handle(&self, _: ()) -> Result<BuildInfo, RynkError> {
+impl HandleSync<GetBuildInfo> for RynkService<'_> {
+    fn handle_sync(&self, _: ()) -> Result<BuildInfo, RynkError> {
         Ok(self.build_info.clone())
     }
 }

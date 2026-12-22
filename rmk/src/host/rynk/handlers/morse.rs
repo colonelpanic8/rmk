@@ -58,8 +58,8 @@ impl HandleBulk<SetMorseBulk> for RynkService<'_> {
     }
 }
 
-impl Handle<GetMorseHoldTriggerPositions> for RynkService<'_> {
-    async fn handle(&self, _: ()) -> Result<MorseHoldTriggerPositionState, RynkError> {
+impl HandleSync<GetMorseHoldTriggerPositions> for RynkService<'_> {
+    fn handle_sync(&self, _: ()) -> Result<MorseHoldTriggerPositionState, RynkError> {
         Ok(self.ctx.morse_hold_trigger_positions())
     }
 }
@@ -81,14 +81,14 @@ impl Handle<SetMorseHoldTriggerPositions> for RynkService<'_> {
     }
 }
 
-impl Handle<GetMorseProfileCount> for RynkService<'_> {
-    async fn handle(&self, _: ()) -> Result<u8, RynkError> {
+impl HandleSync<GetMorseProfileCount> for RynkService<'_> {
+    fn handle_sync(&self, _: ()) -> Result<u8, RynkError> {
         Ok(self.ctx.morse_profiles_capacity() as u8)
     }
 }
 
-impl Handle<GetMorseProfile> for RynkService<'_> {
-    async fn handle(&self, idx: u8) -> Result<MorseProfile, RynkError> {
+impl HandleSync<GetMorseProfile> for RynkService<'_> {
+    fn handle_sync(&self, idx: u8) -> Result<MorseProfile, RynkError> {
         self.ctx.get_morse_profile(idx).ok_or(RynkError::Invalid)
     }
 }
@@ -127,8 +127,8 @@ impl HandleBulk<SetMorseProfileBulk> for RynkService<'_> {
     }
 }
 
-impl Handle<GetMorseProfileState> for RynkService<'_> {
-    async fn handle(&self, request: GetMorseProfileStateRequest) -> Result<MorseProfileState, RynkError> {
+impl HandleSync<GetMorseProfileState> for RynkService<'_> {
+    fn handle_sync(&self, request: GetMorseProfileStateRequest) -> Result<MorseProfileState, RynkError> {
         Ok(self.ctx.morse_profile_state(request.offset))
     }
 }
