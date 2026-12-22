@@ -1431,7 +1431,7 @@ impl<'a> Keyboard<'a> {
                     for idx in released_combos {
                         if let Some(output) = self
                             .keymap
-                            .with_combos(|combos| combos[idx as usize].as_ref().map(|c| c.config.output))
+                            .with_combos(|combos| combos[idx as usize].as_ref().map(|c| c.output()))
                         {
                             self.process_key_action(&output, KeyboardEvent::combo(idx, false), event_time)
                                 .await;

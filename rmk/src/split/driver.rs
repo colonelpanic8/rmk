@@ -507,13 +507,10 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                 .send(&SplitMessage::SleepState(crate::state::current_sleep_state()))
                 .await
                 .is_err()
-        {
-            return;
-        }
-        if self
-            .send(&SplitMessage::LayerState(super::current_layer_state()))
-            .await
-            .is_err()
+            || self
+                .send(&SplitMessage::LayerState(super::current_layer_state()))
+                .await
+                .is_err()
         {
             return;
         }
