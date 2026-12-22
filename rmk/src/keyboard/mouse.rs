@@ -147,6 +147,8 @@ pub(crate) struct MouseState {
     /// Pressed button indices and who holds them, so a button shared by several
     /// keys stays down until its last holder releases it.
     button_holders: Vec<(KeyboardEventSource, u8), 16>,
+    /// Held accel bits and who holds them, so a speed lasts until its last holder releases.
+    accel_holders: Vec<(KeyboardEventSource, u8), 8>,
     accel: u8,
     movement: DirectionState,
     wheel: DirectionState,
@@ -173,6 +175,7 @@ impl MouseState {
                 pan: 0,
             },
             button_holders: Vec::new(),
+            accel_holders: Vec::new(),
             accel: 0,
             movement: DirectionState::default(),
             wheel: DirectionState::default(),
@@ -199,11 +202,15 @@ impl MouseState {
                     self.wheel.update(direction, pressed, delay);
                 }
                 MouseCategory::Accel(bit) => {
-                    if pressed {
-                        self.accel |= bit;
-                    } else {
-                        self.accel &= !bit;
+                    // A macro's keys have no physical owner. Any event on the same key can release them.
+                    self.accel_holders.retain(|&(source, held)| match source {
+                        KeyboardEventSource::Macro => held != bit,
+                        _ => source != event.source,
+                    });
+                    if pressed && self.accel_holders.push((event.source, bit)).is_err() {
+                        warn!("Too many MouseAccel keys held, dropped {:?}", key);
                     }
+                    self.accel = self.accel_holders.iter().fold(0, |acc, &(_, held)| acc | held);
                     return MouseAction::None;
                 }
                 MouseCategory::Button(index) => {
@@ -357,6 +364,20 @@ impl MouseState {
         (scaled / denominator).clamp(i16::MIN as i32, i16::MAX as i32) as i16
     }
 
+    /// Mouse keys and pointing devices use the fastest held speed key.
+    fn accel_quarters(accel: u8) -> u8 {
+        match accel {
+            0b000 => 4,
+            0b001 => 1,
+            0b010 | 0b011 => 2,
+            _ => 8,
+        }
+    }
+
+    pub(super) fn pointing_speed_quarters(&self) -> u8 {
+        Self::accel_quarters(self.accel)
+    }
+
     /// Two-step speed calculation:
     /// Step 1: acceleration curve based on repeat count
     /// Step 2: accel multiplier (Accel0=0.25x, Accel1=0.5x, Accel2=2.0x, highest wins)
@@ -379,31 +400,8 @@ impl MouseState {
             (min_unit + (unit_range * progress_num / progress_den.max(1))) as u16
         };
 
-        // Step 2: Apply accel multiplier (highest active wins)
-        let multiplied: u16 = if accel & (1 << 2) != 0 {
-            // Accel2: 2.0x
-            base.saturating_mul(2)
-        } else if accel & (1 << 1) != 0 {
-            // Accel1: 0.5x (round up to avoid zero)
-            base.div_ceil(2)
-        } else if accel & (1 << 0) != 0 {
-            // Accel0: 0.25x (round up to avoid zero)
-            base.div_ceil(4)
-        } else {
-            base
-        };
-
-        // Step 3: Clamp to [1, max]
-        let clamped = if max == 0 {
-            1u16
-        } else if multiplied > max as u16 {
-            max as u16
-        } else if multiplied == 0 {
-            1
-        } else {
-            multiplied
-        };
-        clamped as i16
+        let multiplied = (u32::from(base) * u32::from(Self::accel_quarters(accel))).div_ceil(4);
+        multiplied.clamp(1, u32::from(max.max(1))) as i16
     }
 
     /// Calculate mouse movement distance based on current repeat count and acceleration settings
@@ -493,6 +491,20 @@ mod test {
         let action = state.process(HidKeyCode::MouseRight, KeyboardEvent::key(0, 0, false), &config);
         assert_eq!(state.report.x, 0);
         assert_eq!(action, MouseAction::SendReport);
+    }
+
+    #[test]
+    fn a_speed_lasts_until_its_last_source_releases() {
+        let mut state = MouseState::new();
+        let config = default_config();
+        for (col, pressed, quarters) in [(0, true, 1), (1, true, 1), (1, true, 1), (0, false, 1), (1, false, 4)] {
+            state.process(HidKeyCode::MouseAccel0, KeyboardEvent::key(0, col, pressed), &config);
+            assert_eq!(
+                state.pointing_speed_quarters(),
+                quarters,
+                "col={col}, pressed={pressed}"
+            );
+        }
     }
 
     #[test]
