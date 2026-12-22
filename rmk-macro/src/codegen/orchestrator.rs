@@ -560,19 +560,13 @@ pub(crate) fn expand_keymap_and_storage(hardware: &Hardware, keymap: &Keymap) ->
         quote! { let per_key_config = ::rmk::config::PositionalConfig::new(#key_info_config); }
     };
 
-    let total_num_encoders = keymap.num_encoder;
-
-    let keymap_data_init = if total_num_encoders == 0 {
-        quote! {
-            let mut keymap_data = ::rmk::KeymapData::new(get_default_keymap());
-        }
-    } else {
-        quote! {
-            let mut keymap_data = ::rmk::KeymapData::new_with_encoder(
-                get_default_keymap(),
-                get_default_encoder_map(),
-            );
-        }
+    let keymap_data_init = quote! {
+        let mut keymap_data = ::core::mem::MaybeUninit::uninit();
+        let keymap_data = ::rmk::KeymapData::init_in_place(
+            &mut keymap_data,
+            &DEFAULT_KEYMAP,
+            &DEFAULT_ENCODER_MAP,
+        );
     };
 
     if hardware.storage.is_some() {
@@ -580,7 +574,7 @@ pub(crate) fn expand_keymap_and_storage(hardware: &Hardware, keymap: &Keymap) ->
             #initialize_positional_config
             #keymap_data_init
             let (keymap, mut storage) = ::rmk::initialize_keymap_and_storage(
-                &mut keymap_data,
+                keymap_data,
                 storage_partition,
                 &rmk_config.storage_config,
                 &mut behavior_config,
@@ -592,7 +586,7 @@ pub(crate) fn expand_keymap_and_storage(hardware: &Hardware, keymap: &Keymap) ->
             #initialize_positional_config
             #keymap_data_init
             let keymap = ::rmk::initialize_keymap(
-                &mut keymap_data,
+                keymap_data,
                 &mut behavior_config,
                 &per_key_config,
             ).await;
