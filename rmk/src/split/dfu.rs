@@ -14,6 +14,17 @@ pub enum UpdatePolicy {
 }
 
 impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
+    async fn send_firmware_chunk(&mut self, offset: u32, chunk: &[u8]) -> Result<(), ()> {
+        let mut buf = [0u8; crate::split::SPLIT_CHUNK_SIZE];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        self.send(&SplitMessage::FirmwareChunk {
+            offset,
+            len: chunk.len() as u16,
+            data: super::FirmwareChunkData(buf),
+        })
+        .await
+    }
+
     /// Handle a proactive `FirmwareHashResponse` received in the main event
     /// loop (after the initial `check_firmware_update` may have timed out
     /// because the peripheral was not yet booted).
@@ -63,11 +74,9 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                 }
                 const MAX_RETRIES: u32 = 3;
                 for (chunk_idx, chunk) in data.chunks(crate::split::SPLIT_CHUNK_SIZE).enumerate() {
-                    let mut buf = [0u8; crate::split::SPLIT_CHUNK_SIZE];
-                    buf[..chunk.len()].copy_from_slice(chunk);
                     let chunk_offset = base_offset + (chunk_idx * crate::split::SPLIT_CHUNK_SIZE) as u32;
-                    let chunk_crc = crate::crc32::crc32(&buf[..chunk.len()]);
-                    self.passthrough_crc.update(&buf[..chunk.len()]);
+                    let chunk_crc = crate::crc32::crc32(chunk);
+                    self.passthrough_crc.update(chunk);
 
                     let mut retries = 0;
                     let mut acked = false;
@@ -89,12 +98,7 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                             chunk.len()
                         );
 
-                        let msg = SplitMessage::FirmwareChunk {
-                            offset: chunk_offset,
-                            len: chunk.len() as u16,
-                            data: super::FirmwareChunkData(buf),
-                        };
-                        if self.send(&msg).await.is_err() {
+                        if self.send_firmware_chunk(chunk_offset, chunk).await.is_err() {
                             error!("dfu_split: disconnected during chunk send");
                             return;
                         }
@@ -321,10 +325,8 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
 
             for (offset, chunk) in firmware.chunks(crate::split::SPLIT_CHUNK_SIZE).enumerate() {
                 let offset_bytes = (offset * crate::split::SPLIT_CHUNK_SIZE) as u32;
-                let mut data = [0u8; crate::split::SPLIT_CHUNK_SIZE];
-                data[..chunk.len()].copy_from_slice(chunk);
-                let chunk_crc = crate::crc32::crc32(&data[..chunk.len()]);
-                central_crc.update(&data[..chunk.len()]);
+                let chunk_crc = crate::crc32::crc32(chunk);
+                central_crc.update(chunk);
 
                 let mut retries = 0;
                 let mut acked = false;
@@ -339,15 +341,7 @@ impl<T: SplitReader + SplitWriter> PeripheralManager<T> {
                         );
                     }
 
-                    if self
-                        .send(&SplitMessage::FirmwareChunk {
-                            offset: offset_bytes,
-                            len: chunk.len() as u16,
-                            data: super::FirmwareChunkData(data),
-                        })
-                        .await
-                        .is_err()
-                    {
+                    if self.send_firmware_chunk(offset_bytes, chunk).await.is_err() {
                         error!("dfu_split: disconnected during chunk send");
                         return;
                     }
