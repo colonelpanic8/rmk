@@ -147,6 +147,8 @@ pub(crate) struct MouseState {
     /// Pressed button indices and who holds them, so a button shared by several
     /// keys stays down until its last holder releases it.
     button_holders: Vec<(KeyboardEventSource, u8), 16>,
+    /// Held accel bits and who holds them, so a speed lasts until its last holder releases.
+    accel_holders: Vec<(KeyboardEventSource, u8), 8>,
     accel: u8,
     movement: DirectionState,
     wheel: DirectionState,
@@ -169,6 +171,7 @@ impl MouseState {
                 pan: 0,
             },
             button_holders: Vec::new(),
+            accel_holders: Vec::new(),
             accel: 0,
             movement: DirectionState::default(),
             wheel: DirectionState::default(),
@@ -191,11 +194,15 @@ impl MouseState {
                     self.wheel.update(direction, pressed, delay);
                 }
                 MouseCategory::Accel(bit) => {
-                    if pressed {
-                        self.accel |= bit;
-                    } else {
-                        self.accel &= !bit;
+                    // A macro's keys have no physical owner. Any event on the same key can release them.
+                    self.accel_holders.retain(|&(source, held)| match source {
+                        KeyboardEventSource::Macro => held != bit,
+                        _ => source != event.source,
+                    });
+                    if pressed && self.accel_holders.push((event.source, bit)).is_err() {
+                        warn!("Too many MouseAccel keys held, dropped {:?}", key);
                     }
+                    self.accel = self.accel_holders.iter().fold(0, |acc, &(_, held)| acc | held);
                     return MouseAction::None;
                 }
                 MouseCategory::Button(index) => {
@@ -445,6 +452,20 @@ mod test {
         let action = state.process(HidKeyCode::MouseRight, KeyboardEvent::key(0, 0, false), &config);
         assert_eq!(state.report.x, 0);
         assert_eq!(action, MouseAction::SendReport);
+    }
+
+    #[test]
+    fn a_speed_lasts_until_its_last_source_releases() {
+        let mut state = MouseState::new();
+        let config = default_config();
+        for (col, pressed, quarters) in [(0, true, 1), (1, true, 1), (1, true, 1), (0, false, 1), (1, false, 4)] {
+            state.process(HidKeyCode::MouseAccel0, KeyboardEvent::key(0, col, pressed), &config);
+            assert_eq!(
+                state.pointing_speed_quarters(),
+                quarters,
+                "col={col}, pressed={pressed}"
+            );
+        }
     }
 
     #[test]
