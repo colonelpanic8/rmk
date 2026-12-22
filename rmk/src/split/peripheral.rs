@@ -10,7 +10,7 @@ use trouble_host::prelude::*;
 #[cfg(all(feature = "_ble", feature = "storage"))]
 use {
     super::ble::PeerAddress,
-    crate::storage::{StorageItem, store_unchecked},
+    crate::storage::StorageItem,
 };
 
 use super::SplitMessage;
