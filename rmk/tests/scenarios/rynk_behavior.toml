@@ -151,10 +151,10 @@ steps = [
   { rynk = { cmd = "SetCombo", payload = { index = 0, config = { actions = [
     { Single = { Key = { Hid = "A" } } },
     { Single = { Key = { Hid = "B" } } },
-  ], output = { Single = { Key = { Hid = "C" } } } } } } },
+  ], output = { Single = { Key = { Hid = "C" } } }, layers = 0xFFFFFFFF } } } },
   { rynk = { cmd = "SetBehaviorConfig", payload = { combo_timeout_ms = 200, oneshot_timeout_ms = 1000, tap_interval_ms = 200, tap_capslock_interval_ms = 250, morse_default_profile = {}, morse_prior_idle_time_ms = 120 } } },
   { press = [0, 0] },
-  { rynk = { cmd = "SetCombo", payload = { index = 0, config = { actions = [], output = "No" } } } },
+  { rynk = { cmd = "SetCombo", payload = { index = 0, config = { actions = [], output = "No", layers = 0xFFFFFFFF } } } },
   { release = [0, 0] },
   { delay = 250 },
 ]
