@@ -225,8 +225,10 @@ pub(crate) async fn scan_and_connect_peripherals<'a, C: Controller + CentralCmds
                             if recoveries[id].missed() {
                                 warn!("Connect to peripheral {} repeatedly timed out, rescanning", id);
                                 peripheral_slots[id] = SlotState::NoAddr;
-                                store_unchecked(StorageItem::PeerAddress(PeerAddress::new(id as u8, false, [0; 6])))
-                                    .await;
+                                crate::storage::store_unchecked_with(id as u8, |id| {
+                                    StorageItem::PeerAddress(PeerAddress::new(id, false, [0; 6]))
+                                })
+                                .await;
                             } else {
                                 debug!("Connect to peripheral {} timed out, re-arming", id);
                             }
